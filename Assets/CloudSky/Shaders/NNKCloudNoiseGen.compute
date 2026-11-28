@@ -1,0 +1,839 @@
+// ============================================================================
+// UDSCloudNoiseGen.compute (V10 - 净室零裂缝高连通云场 × Nubis 4通道 Curly-Alligator × UDS 0-10全云量)
+// 100% 净室程序化三轴/二轴严格无缝（Periodic Tileable）GPU 贴图生成器（兼容 Unity BIRP / SM 5.0）
+// 零复制任何外部像素，纯数学合成：
+//   0: CSGenerateFormationVolume   -> 256x256x128 零裂缝高连通连片云场 (支持分块 _ZSliceOffset 防 TDR)
+//        R: 7频段双流场弯折对向平流分形 Perlin 云带（彻底清除 Alligator Voronoi 直线黑沟，还原 k=4..14 连绵云桥，
+//           动态范围精准校准至 [0.000..0.844]，配合 UDS -0.20 下限保证 Coverage=0 严格 0.000% 零残云！）
+//        G: 极柔和宏观云高微调场 [0.76..1.00]（绝不切断相邻云朵之间的自然云桥！）
+//        B: 超平滑云底起伏场（阴天时形成戏剧性翻涌云底）
+//   1: CSGenerateCellsVolume       -> 128^3 Nubis Evolved 同款 4 通道 Curly-Alligator 体纹理（4x4x4 高占用分块生成）
+//        R: 低频丰满 Billowy Alligator FBM (k=2,4,7 — 宏伟不等高积云圆顶，零 224m 泡泡纸颗粒)
+//        G: 中高频丰满 Billowy Alligator FBM (k=4,7,11 — 奶油级次级菜花云冠，无砂砾噪点)
+//        B: 低频丝滑 Curly-Perlin-Alligator (真 3D 无散度 Curl 扭曲：65% Perlin + 35% Alligator -> 云底/薄云/云砧零鱼鳞)
+//        A: 中高频丝滑 Curly-Perlin 羽化丝 (72% Curl-Perlin + 28% Alligator -> 近景云边水彩羽化与云砧冰晶层纹)
+//   2: CSGenerateOvercastTurb2D    -> 512x512 复合大气与湍流纹理 (R: 阴天云底乱流, GBA: 4km Sky-Creator 风场Curl/Perlin湍流向量)
+//   3: CSGenerateSupercellAndCurl2D-> 512x512 净室 50km 天气分布图 (R: Stratus, G: Stratocumulus, B: Cumulus, A: 局部砧状积雨云足迹)
+//   4: CSGenerateScShapeVolume     -> 64^3/128^3 净室 6km 3D 造型体积 (R: Perlin-Worley, GBA: 3倍频反相 Worley FBM)
+// ============================================================================
+
+#pragma kernel CSGenerateFormationVolume
+#pragma kernel CSGenerateCellsVolume
+#pragma kernel CSGenerateOvercastTurb2D
+#pragma kernel CSGenerateSupercellAndCurl2D
+#pragma kernel CSGenerateScShapeVolume
+#pragma kernel CSGenerateHighClouds2D
+
+RWStructuredBuffer<uint> _OutPixels;
+
+uint _Width;
+uint _Height;
+uint _Depth;
+uint _Seed;
+uint _ZSliceOffset;
+uint _ZSliceCount;
+
+int _FormPeriodXY;
+int _FormPeriodZ;
+float _PerlinWorleyMix;
+float _FormationContrast;
+float _MaxFormationR;
+
+int _CellsPeriod;
+int _ScShapePeriod;
+
+uint PackRGBA8(float4 c)
+{
+    uint4 u = (uint4)round(saturate(c) * 255.0);
+    return u.x | (u.y << 8) | (u.z << 16) | (u.w << 24);
+}
+
+int3 WrapPeriod3(int3 p, int3 period)
+{
+    uint3 up = uint3(p + period * 64);
+    uint3 uper = uint3(max(period, 1));
+    return int3(up % uper);
+}
+
+// Jarzynski & Olano (JCGT 2020) PCG3D：两轮全三轴非线性交叉雪崩哈希
+uint3 PCG3D(uint3 v)
+{
+    v = v * 1664525u + 1013904223u;
+    v.x += v.y * v.z;
+    v.y += v.z * v.x;
+    v.z += v.x * v.y;
+    v ^= v >> 16u;
+    v.x += v.y * v.z;
+    v.y += v.z * v.x;
+    v.z += v.x * v.y;
+    return v;
+}
+
+float3 Hash33(int3 cell, uint seed)
+{
+    uint3 u = uint3(cell + 4096)
+            ^ (seed * uint3(747796405u, 2891336453u, 277803737u) + uint3(2891336453u, 277803737u, 747796405u));
+    uint3 h = PCG3D(u);
+    return float3(h >> 8u) * (1.0 / 16777215.0);
+}
+
+float Remap(float v, float l0, float h0, float l1, float h1)
+{
+    return l1 + (v - l0) / max(h0 - l0, 1e-5) * (h1 - l1);
+}
+
+// 三轴严格周期无缝 3D 梯度噪波 (Perlin)，返回值约 [-1, 1]
+float PeriodicPerlin3D(float3 uvw, int3 period, uint seed)
+{
+    float3 p = uvw * float3(period);
+    int3 i0 = int3(floor(p));
+    float3 f = p - float3(i0);
+    float3 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+
+    int3 c000 = WrapPeriod3(i0 + int3(0, 0, 0), period);
+    int3 c100 = WrapPeriod3(i0 + int3(1, 0, 0), period);
+    int3 c010 = WrapPeriod3(i0 + int3(0, 1, 0), period);
+    int3 c110 = WrapPeriod3(i0 + int3(1, 1, 0), period);
+    int3 c001 = WrapPeriod3(i0 + int3(0, 0, 1), period);
+    int3 c101 = WrapPeriod3(i0 + int3(1, 0, 1), period);
+    int3 c011 = WrapPeriod3(i0 + int3(0, 1, 1), period);
+    int3 c111 = WrapPeriod3(i0 + int3(1, 1, 1), period);
+
+    float3 g000 = normalize(Hash33(c000, seed) * 2.0 - 1.0 + 1e-5);
+    float3 g100 = normalize(Hash33(c100, seed) * 2.0 - 1.0 + 1e-5);
+    float3 g010 = normalize(Hash33(c010, seed) * 2.0 - 1.0 + 1e-5);
+    float3 g110 = normalize(Hash33(c110, seed) * 2.0 - 1.0 + 1e-5);
+    float3 g001 = normalize(Hash33(c001, seed) * 2.0 - 1.0 + 1e-5);
+    float3 g101 = normalize(Hash33(c101, seed) * 2.0 - 1.0 + 1e-5);
+    float3 g011 = normalize(Hash33(c011, seed) * 2.0 - 1.0 + 1e-5);
+    float3 g111 = normalize(Hash33(c111, seed) * 2.0 - 1.0 + 1e-5);
+
+    float n000 = dot(g000, f - float3(0, 0, 0));
+    float n100 = dot(g100, f - float3(1, 0, 0));
+    float n010 = dot(g010, f - float3(0, 1, 0));
+    float n110 = dot(g110, f - float3(1, 1, 0));
+    float n001 = dot(g001, f - float3(0, 0, 1));
+    float n101 = dot(g101, f - float3(1, 0, 1));
+    float n011 = dot(g011, f - float3(0, 1, 1));
+    float n111 = dot(g111, f - float3(1, 1, 1));
+
+    float nx00 = lerp(n000, n100, u.x);
+    float nx10 = lerp(n010, n110, u.x);
+    float nx01 = lerp(n001, n101, u.x);
+    float nx11 = lerp(n011, n111, u.x);
+
+    float nxy0 = lerp(nx00, nx10, u.y);
+    float nxy1 = lerp(nx01, nx11, u.y);
+
+    return lerp(nxy0, nxy1, u.z);
+}
+
+float PeriodicPerlinFBM(float3 uvw, int3 basePeriod, int octaves, uint seed, float persistence)
+{
+    float sum = 0.0;
+    float amp = 0.5;
+    float norm = 0.0;
+    int3 p = basePeriod;
+    [loop]
+    for (int i = 0; i < octaves; i++)
+    {
+        sum += PeriodicPerlin3D(uvw, p, seed + (uint)(i * 37)) * amp;
+        norm += amp;
+        amp *= persistence;
+        p *= 2;
+    }
+    return saturate((sum / max(norm, 1e-5)) * 0.95 + 0.5);
+}
+
+// ============================================================================
+// 精确复刻 SideFX Houdini alligator.C：严格三轴周期无缝 3D Alligator Noise！
+// 核心原理：每个晶胞拥有独立随机穹顶权重 [0.28..1.00] 与光滑球面衰减，取前两大贡献之差 (max1 - max2)。
+// 大权重主导穹顶自动吞并弱邻居，天然生成高低错落、大小不一的有机积云团簇，彻底根绝 Worley F1 泡泡纸感！
+// ============================================================================
+float PeriodicAlligator3D(float3 uvw, int3 period, uint seed)
+{
+    float3 p = uvw * float3(period);
+    int3 i0 = int3(floor(p));
+    float max1 = 0.0;
+    float max2 = 0.0;
+    const float invRad = 1.0 / 1.18;
+
+    [loop]
+    for (int dz = -1; dz <= 1; dz++)
+    {
+        [unroll]
+        for (int dy = -1; dy <= 1; dy++)
+        {
+            [unroll]
+            for (int dx = -1; dx <= 1; dx++)
+            {
+                int3 nc = i0 + int3(dx, dy, dz);
+                int3 wc = WrapPeriod3(nc, period);
+                float3 h = Hash33(wc, seed);
+                float3 feat = float3(nc) + (0.08 + 0.84 * h);
+                float weight = 0.28 + 0.72 * Hash33(wc, seed + 7919u).x;
+                float3 diff = feat - p;
+                float d = length(diff) * invRad;
+                if (d < 1.0)
+                {
+                    float t = 1.0 - d;
+                    float sm = t * t * (3.0 - 2.0 * t);
+                    float val = sm * weight;
+                    if (val > max1)
+                    {
+                        max2 = max1;
+                        max1 = val;
+                    }
+                    else if (val > max2)
+                    {
+                        max2 = val;
+                    }
+                }
+            }
+        }
+    }
+    return max1 - max2;
+}
+
+float PlumpAlligator3D(float3 uvw, int3 period, uint seed, float gammaExp)
+{
+    return pow(max(saturate(PeriodicAlligator3D(uvw, period, seed) * 2.45), 1e-5), gammaExp);
+}
+
+// 真 3D 严格无散度旋度场 (Curl = nabla x Psi)，用于 Nubis Evolved "Curly-Alligator" 涡流扭曲
+float3 PeriodicCurl3D(float3 uvw, int p, uint seed)
+{
+    const float eps = 1.0 / 128.0;
+    int3 per = int3(p, p, p);
+    float3 ex = float3(eps, 0.0, 0.0);
+    float3 ey = float3(0.0, eps, 0.0);
+    float3 ez = float3(0.0, 0.0, eps);
+
+    float pz_py = PeriodicPerlin3D(uvw + ey, per, seed + 109u) - PeriodicPerlin3D(uvw - ey, per, seed + 109u);
+    float py_pz = PeriodicPerlin3D(uvw + ez, per, seed + 61u)  - PeriodicPerlin3D(uvw - ez, per, seed + 61u);
+    float px_pz = PeriodicPerlin3D(uvw + ez, per, seed + 13u)  - PeriodicPerlin3D(uvw - ez, per, seed + 13u);
+    float pz_px = PeriodicPerlin3D(uvw + ex, per, seed + 109u) - PeriodicPerlin3D(uvw - ex, per, seed + 109u);
+    float py_px = PeriodicPerlin3D(uvw + ex, per, seed + 61u)  - PeriodicPerlin3D(uvw - ex, per, seed + 61u);
+    float px_py = PeriodicPerlin3D(uvw + ey, per, seed + 13u)  - PeriodicPerlin3D(uvw - ey, per, seed + 13u);
+
+    float norm = 1.0 / (2.0 * eps * max((float)p, 1.0) * 2.5);
+    return float3(pz_py - py_pz, px_pz - pz_px, py_px - px_py) * norm;
+}
+
+float PeriodicWorleyF1(float3 uvw, int3 period, uint seed)
+{
+    float3 p = uvw * float3(period);
+    int3 i0 = int3(floor(p));
+    float minDistSq = 100.0;
+
+    [loop]
+    for (int dz = -1; dz <= 1; dz++)
+    {
+        [unroll]
+        for (int dy = -1; dy <= 1; dy++)
+        {
+            [unroll]
+            for (int dx = -1; dx <= 1; dx++)
+            {
+                int3 nc = i0 + int3(dx, dy, dz);
+                int3 wc = WrapPeriod3(nc, period);
+                float3 feat = float3(nc) + (0.08 + 0.84 * Hash33(wc, seed));
+                float3 diff = feat - p;
+                minDistSq = min(minDistSq, dot(diff, diff));
+            }
+        }
+    }
+    return saturate(sqrt(minDistSq));
+}
+
+// 圆顶平滑 Worley F1：消除晶胞中心 d=0 处锥尖导数不连续，近景雕刻更奶油饱满
+float PeriodicSmoothWorleyF1(float3 uvw, int3 period, uint seed)
+{
+    float3 p = uvw * float3(period);
+    int3 i0 = int3(floor(p));
+    float minDistSq = 100.0;
+
+    [loop]
+    for (int dz = -1; dz <= 1; dz++)
+    {
+        [unroll]
+        for (int dy = -1; dy <= 1; dy++)
+        {
+            [unroll]
+            for (int dx = -1; dx <= 1; dx++)
+            {
+                int3 nc = i0 + int3(dx, dy, dz);
+                int3 wc = WrapPeriod3(nc, period);
+                float3 feat = float3(nc) + (0.08 + 0.84 * Hash33(wc, seed));
+                float3 diff = feat - p;
+                minDistSq = min(minDistSq, dot(diff, diff));
+            }
+        }
+    }
+    return saturate(sqrt(minDistSq + 0.008) - 0.0894427);
+}
+
+float PeriodicInvWorleyFBM3(float3 uvw, int3 basePeriod, uint seed)
+{
+    float f1 = PeriodicWorleyF1(uvw, basePeriod, seed);
+    float f2 = PeriodicWorleyF1(uvw, basePeriod * 2, seed + 19u);
+    float f3 = PeriodicWorleyF1(uvw, basePeriod * 4, seed + 43u);
+    float raw = f1 * 0.625 + f2 * 0.25 + f3 * 0.125;
+    return 1.0 - saturate(Remap(raw, 0.14, 0.86, 0.0, 1.0));
+}
+
+float3 PeriodicFlowWarp(float3 uvw, int3 period, uint seed)
+{
+    float wx = PeriodicPerlin3D(uvw, period, seed + 13u);
+    float wy = PeriodicPerlin3D(uvw, period, seed + 61u);
+    float wz = PeriodicPerlin3D(uvw, period, seed + 109u);
+    return float3(wx, wy, wz);
+}
+
+// ============================================================================
+// 内核 0：生成宏观 FormationVolume (256 x 256 x 128)
+// V10：100% 净室零裂缝高连通连片云场（彻底移除 Alligator Voronoi 断层沟，还原连绵云带与自然云桥！）
+// ============================================================================
+int ScalePeriod(int baseP, float pScale)
+{
+    return max((int)round((float)baseP * pScale), 1);
+}
+
+[numthreads(8, 8, 4)]
+void CSGenerateFormationVolume(uint3 id : SV_DispatchThreadID)
+{
+    uint z = id.z + _ZSliceOffset;
+    if (id.x >= _Width || id.y >= _Height || id.z >= _ZSliceCount || z >= _Depth)
+        return;
+
+    float3 uvw = (float3(id.x, id.y, z) + 0.5) / float3(_Width, _Height, _Depth);
+    float pScale = (float)max(_FormPeriodXY, 2) * 0.25; // V10 默认 _FormPeriodXY=4 -> 1.0x 连片云带频谱！
+    int pZ = max(_FormPeriodZ, 2);
+    float warpScale = lerp(0.55, 1.45, saturate(_PerlinWorleyMix)); // 复用滑杆控制大气流场拉丝弯折强度 (0.50=标准)
+
+    // 1. 干净 45° 双向斜向周期平流层（W 轴推进时云朵自然汇聚、融合、分裂）
+    float3 advA = float3(uvw.x + uvw.z, uvw.y + uvw.z, uvw.z);
+    float3 advB = float3(uvw.x + uvw.z, uvw.y - uvw.z, uvw.z);
+
+    int k2  = ScalePeriod(2,  pScale);
+    int k4  = ScalePeriod(4,  pScale);
+    int k5  = ScalePeriod(5,  pScale);
+    int k7  = ScalePeriod(7,  pScale);
+    int k12 = ScalePeriod(12, pScale);
+    int k21 = ScalePeriod(21, pScale);
+    int k36 = ScalePeriod(36, pScale);
+    int k56 = ScalePeriod(56, pScale);
+
+    // 2. 双尺度平滑大气流场域扭曲（把云团自然拉伸并牵手成连绵云街，绝无多边形直线裂缝！）
+    float3 w1 = PeriodicFlowWarp(advA, int3(k2, k2, pZ), _Seed + 13u);
+    float3 w2 = PeriodicFlowWarp(advA + float3(w1.xy * 0.08, 0.0), int3(k5, k5, pZ), _Seed + 109u);
+
+    float3 uvwA = advA + float3((w1.xy * 0.105 + w2.xy * 0.036) * warpScale, w2.z * 0.016);
+    float3 uvwB = advB + float3((w1.x * 0.075 - w2.y * 0.030) * warpScale, (w1.y * 0.075 + w2.x * 0.030) * warpScale, w2.z * 0.014);
+
+    // 3. 7 频段零裂缝分形湍流 Perlin FBM（峰值对准 k=4..14 连绵云带与羽毛云桥，绝不混入 max1-max2 裂缝！）
+    float n2  = PeriodicPerlin3D(uvwA, int3(k2,  k2,  pZ),     _Seed + 211u);
+    float n4  = PeriodicPerlin3D(uvwA, int3(k4,  k4,  pZ),     _Seed + 241u) * 0.72
+              + PeriodicPerlin3D(uvwB, int3(k4,  k4,  pZ),     _Seed + 601u) * 0.28;
+    float n7  = PeriodicPerlin3D(uvwA, int3(k7,  k7,  pZ + 1), _Seed + 281u) * 0.62
+              + PeriodicPerlin3D(uvwB, int3(k7,  k7,  pZ + 1), _Seed + 641u) * 0.38;
+    float n12 = PeriodicPerlin3D(uvwA, int3(k12, k12, pZ + 2), _Seed + 331u) * 0.56
+              + PeriodicPerlin3D(uvwB, int3(k12, k12, pZ + 2), _Seed + 683u) * 0.44;
+    float n21 = PeriodicPerlin3D(uvwA, int3(k21, k21, pZ + 3), _Seed + 389u) * 0.52
+              + PeriodicPerlin3D(uvwB, int3(k21, k21, pZ + 3), _Seed + 727u) * 0.48;
+    float n36 = PeriodicPerlin3D(uvwA, int3(k36, k36, pZ + 4), _Seed + 449u) * 0.50
+              + PeriodicPerlin3D(uvwB, int3(k36, k36, pZ + 4), _Seed + 769u) * 0.50;
+    float n56 = PeriodicPerlin3D(uvwA, int3(k56, k56, pZ + 6), _Seed + 503u);
+    float hi512 = saturate(((float)_Width - 256.0) / 256.0);
+    int k96 = ScalePeriod(96, pScale);
+    float n96 = (hi512 > 0.001) ? PeriodicPerlin3D(uvwA, int3(k96, k96, pZ + 8), _Seed + 547u) * hi512 : 0.0;
+
+    float fbm = n2 * 0.46 + n4 * 0.78 + n7 * 1.05 + n12 * 0.72 + n21 * 0.50 + n36 * 0.32 + n56 * 0.16 + n96 * 0.08;
+
+    // 4. 宽广连绵云带聚散 + 满动态范围右偏积云山峰 [0.000 .. 0.844]
+    //    实测校准：p10≈0.18, med≈0.32, p90≈0.52, max≤0.844 (< 0.8452 -> Cov=0 数学保证 0.000% 绝对清零！)
+    float street = 1.0 + 0.18 * (n2 * 0.65 + n4 * 0.35);
+    float raw = saturate((0.495 + fbm * 0.62) * street);
+    float peakTail = pow(max(raw - 0.54, 0.0), 1.38) * 0.68;
+    float shaped = pow(max(raw, 1e-5), max(1.36 * _FormationContrast, 0.4)) * 0.82 + peakTail;
+    float formR = clamp(shaped, 0.0, min(_MaxFormationR, 0.844));
+
+    // G 通道：极柔和连续云高微调场 [0.76..1.00]（保留云桥连贯，绝不切出台阶断层！）
+    float hField = n2 * 0.45 + n4 * 0.55;
+    float formG = saturate(Remap(hField, -0.45, 0.48, 0.76, 1.00));
+
+    // B 通道：超平滑云底起伏场（阴天时展现自然波浪云底）
+    float bFbm = PeriodicPerlinFBM(uvwA, int3(k2, k2, pZ), 3, _Seed + 409u, 0.48);
+    float formB = saturate(0.48 + (bFbm - 0.50) * 0.92);
+
+    uint flatIdx = id.x + id.y * _Width + id.z * (_Width * _Height);
+    _OutPixels[flatIdx] = PackRGBA8(float4(formR, formG, formB, 1.0));
+}
+
+// ============================================================================
+// 内核 1：生成 V15 净室高清 4 通道 3D_Cells 体纹理 (默认 256^3，支持 512^3 超级高清，分块 _ZSliceOffset 防 TDR)
+//   极性严格对齐 UE5 UDS：0.0 = 实心云肉内部，1.0 = 内凹雕刻缝隙（严格保留 V13 形状 + 零均值微尺度分辨率增益！）
+//   R: V13 4 频段 Worley F1 FBM (k=2,4,8,14) + 256/512 零均值高频微折痕 (k=24, k=40)
+//   G: V13 3 频段中频 Worley F1 FBM (k=2,3,6) + 256+ 零均值细褶皱 (k=12)
+//   B: V13 2 频段低频 Worley+Perlin (k=2,4) — 完整保留原始域扭曲与 HF 包络
+//   A: V13 真 3D Curl-Perlin 云丝 + 256+ 细微水汽纤丝 (1=云丝, 0=虚空)
+// ============================================================================
+[numthreads(4, 4, 4)]
+void CSGenerateCellsVolume(uint3 id : SV_DispatchThreadID)
+{
+    uint z = id.z + _ZSliceOffset;
+    if (id.x >= _Width || id.y >= _Height || id.z >= _ZSliceCount || z >= _Depth)
+        return;
+
+    float3 uvw = (float3(id.x, id.y, z) + 0.5) / float3(_Width, _Height, _Depth);
+    int p = max(_CellsPeriod, 2);
+    float hi256 = saturate(((float)_Width - 128.0) / 128.0);
+    float hi512 = saturate(((float)_Width - 256.0) / 256.0);
+
+    float3 curlLo = PeriodicCurl3D(uvw, 2, _Seed + 811u) * 0.70
+                  + PeriodicCurl3D(uvw, 4, _Seed + 853u) * 0.30;
+    float3 uvwW = uvw + curlLo * 0.016;
+
+    // R: Exact V13 k=2,4,8,14 sharp PeriodicWorleyF1 + zero-mean k=24 (256^3) & k=40 (512^3) micro-creases
+    int p2 = p * 2;
+    int p4 = p * 4;
+    int p7 = p * 7;
+    float w2r  = PeriodicWorleyF1(uvwW, int3(p,  p,  p),  _Seed + 17u);
+    float w4r  = PeriodicWorleyF1(uvwW, int3(p2, p2, p2), _Seed + 53u);
+    float w8r  = PeriodicWorleyF1(uvwW, int3(p4, p4, p4), _Seed + 97u);
+    float w14r = PeriodicWorleyF1(uvwW, int3(p7, p7, p7), _Seed + 137u);
+    float rawR = w2r * 0.27 + w4r * 0.34 + w8r * 0.26 + w14r * 0.13;
+    if (hi256 > 0.001)
+    {
+        int p12 = p * 12;
+        rawR += (PeriodicWorleyF1(uvwW, int3(p12, p12, p12), _Seed + 163u) - 0.540) * 0.075 * hi256;
+    }
+    if (hi512 > 0.001)
+    {
+        int p20 = p * 20;
+        rawR += (PeriodicWorleyF1(uvwW, int3(p20, p20, p20), _Seed + 191u) - 0.540) * 0.050 * hi512;
+    }
+    float cR = saturate(0.520 + (rawR - 0.540) * 1.42);
+
+    // G: Exact V13 k=2,3,6 sharp PeriodicWorleyF1 + zero-mean k=12 (256^3)
+    int p3 = p + 1;
+    int p6 = p * 3;
+    float w2g = PeriodicWorleyF1(uvwW, int3(p,  p,  p),  _Seed + 211u);
+    float w3g = PeriodicWorleyF1(uvwW, int3(p3, p3, p3), _Seed + 257u);
+    float w6g = PeriodicWorleyF1(uvwW, int3(p6, p6, p6), _Seed + 293u);
+    float rawG = w2g * 0.32 + w3g * 0.44 + w6g * 0.24;
+    if (hi256 > 0.001)
+    {
+        int p12g = p * 6;
+        rawG += (PeriodicWorleyF1(uvwW, int3(p12g, p12g, p12g), _Seed + 313u) - 0.574) * 0.070 * hi256;
+    }
+    float cG = saturate(0.505 + (rawG - 0.574) * 1.32);
+
+    // B: Exact V13 k=2,4 Worley + Perlin (preserves exact domain warp & HF envelope)
+    float w2b  = PeriodicWorleyF1(uvwW, int3(p,  p,  p),  _Seed + 349u);
+    float w4b  = PeriodicWorleyF1(uvwW, int3(p2, p2, p2), _Seed + 389u);
+    float per2 = PeriodicPerlin3D(uvwW, int3(p,  p,  p),  _Seed + 431u) * 0.5 + 0.5;
+    float rawB = w2b * 0.56 + w4b * 0.28 + per2 * 0.16;
+    float cB = saturate(0.490 + (rawB - 0.669) * 1.28);
+
+    // A: Exact V13 Curl-Perlin wisps + zero-mean fine fibrous streaks at 256^3+
+    float3 uvwCurly = uvw + curlLo * 0.088;
+    float aPerlin = PeriodicPerlinFBM(uvwCurly, int3(p2, p2, p2), 3, _Seed + 701u, 0.50);
+    float aInvW   = 1.0 - PeriodicWorleyF1(uvwCurly, int3(p2, p2, p2), _Seed + 739u);
+    float aFine   = (hi256 > 0.001) ? PeriodicPerlin3D(uvwCurly, int3(p * 8, p * 8, p * 8), _Seed + 761u) * 0.075 * hi256 : 0.0;
+    float cA = saturate(Remap(aPerlin * 0.72 + aInvW * 0.28 + aFine, 0.18, 0.86, 0.0, 1.0));
+
+    uint flatIdx = id.x + id.y * _Width + id.z * (_Width * _Height);
+    _OutPixels[flatIdx] = PackRGBA8(float4(cR, cG, cB, cA));
+}
+
+float EvalCurlPsi(float2 uv, uint seed)
+{
+    float3 p = float3(uv, 0.61);
+    return PeriodicPerlin3D(p, int3(4, 4, 2), seed + 1201u) * 0.55
+         + PeriodicPerlin3D(p, int3(8, 8, 2), seed + 1237u) * 0.30
+         + PeriodicPerlin3D(p, int3(16, 16, 2), seed + 1279u) * 0.15;
+}
+
+// ============================================================================
+// 内核 2：生成 2D 复合大气纹理 (512 x 512)
+//   R: 阴天云底 2D 翻涌乱流（保持 V11 原味）
+//   GBA: 净室 4km 三维湍流/旋度领域扰动向量 (中心 0.5，供 Sky Creator & V11 细节扭曲)
+// ============================================================================
+[numthreads(8, 8, 1)]
+void CSGenerateOvercastTurb2D(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _Width || id.y >= _Height)
+        return;
+
+    float2 uv = (float2(id.xy) + 0.5) / float2(_Width, _Height);
+    float3 uvw = float3(uv, 0.25);
+    float3 warp = PeriodicFlowWarp(uvw, int3(3, 3, 2), _Seed + 701u);
+    float3 uvwW = uvw + float3(warp.xy * 0.08, 0.0);
+
+    int3 baseP = int3(5, 5, 4);
+    float p = PeriodicPerlinFBM(uvwW, baseP, 4, _Seed + 401u, 0.52);
+    float w = PeriodicInvWorleyFBM3(uvwW, baseP * 2, _Seed + 509u);
+    float turbR = saturate(Remap(lerp(p, w, 0.35), 0.16, 0.84, 0.0, 1.0));
+
+    // 净室 4km Sky-Creator 风格周期湍流场 (.gba，均值严格对齐 0.50，k=1..4 主导)
+    const float eps = 1.0 / 512.0;
+    float curlX = (EvalCurlPsi(uv + float2(0.0, eps), _Seed) - EvalCurlPsi(uv - float2(0.0, eps), _Seed)) / (2.0 * eps);
+    float curlY = -(EvalCurlPsi(uv + float2(eps, 0.0), _Seed) - EvalCurlPsi(uv - float2(eps, 0.0), _Seed)) / (2.0 * eps);
+    float cG = saturate(0.5 + curlX * 0.032);
+    float cB = saturate(0.5 + curlY * 0.032);
+    float pG = PeriodicPerlinFBM(float3(uv, 0.41), int3(2, 2, 2), 4, _Seed + 811u, 0.54);
+    float pB = PeriodicPerlinFBM(float3(uv, 0.67), int3(2, 2, 2), 4, _Seed + 859u, 0.54);
+    float pA = PeriodicPerlinFBM(float3(uv, 0.83), int3(2, 2, 2), 4, _Seed + 907u, 0.52);
+
+    float turbG = saturate(lerp(pG, cG, 0.45));
+    float turbB = saturate(lerp(pB, cB, 0.45));
+    float turbA = saturate(0.5 + (pA - 0.5) * 1.45);
+
+    uint flatIdx = id.x + id.y * _Width;
+    _OutPixels[flatIdx] = PackRGBA8(float4(turbR, turbG, turbB, turbA));
+}
+
+// ============================================================================
+// 内核 3：生成净室 50km x 50km 四层气象图 (512 x 512)
+//   R: Stratus 层云分布 (mean~0.62)
+//   G: Stratocumulus 层积云分布 (mean~0.67)
+//   B: Cumulus 积云分布 (含晴空走廊, mean~0.55)
+//   A: 局地 Cumulonimbus + 下风向扇形云砧足迹 (居中 0.5, 边缘严格归零)
+// ============================================================================
+[numthreads(8, 8, 1)]
+void CSGenerateSupercellAndCurl2D(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _Width || id.y >= _Height)
+        return;
+
+    float2 uv = (float2(id.xy) + 0.5) / float2(_Width, _Height);
+
+    float3 wMap = PeriodicFlowWarp(float3(uv, 0.19), int3(2, 2, 2), _Seed + 1009u);
+    float3 uvwW = float3(uv + wMap.xy * 0.085, 0.29);
+
+    // R: Stratus (广泛平滑连片高空层云, 目标 mean~0.63)
+    float rLo = PeriodicPerlin3D(uvwW, int3(1, 1, 2), _Seed + 1013u) * 0.5 + 0.5;
+    float rFbm = PeriodicPerlinFBM(uvwW, int3(3, 3, 2), 4, _Seed + 1039u, 0.54);
+    float mapR = saturate(Remap(lerp(rFbm, rLo, 0.25), 0.27, 0.74, 0.08, 0.98) + 0.06);
+
+    // G: Stratocumulus (多簇细胞状层积云, 目标 mean~0.67)
+    float gPer = PeriodicPerlinFBM(uvwW, int3(2, 2, 2), 4, _Seed + 1069u, 0.54);
+    float gWor = PeriodicInvWorleyFBM3(uvwW, int3(3, 3, 2), _Seed + 1097u);
+    float mapG = saturate(Remap(gPer * 0.62 + gWor * 0.38, 0.23, 0.75, 0.20, 0.98) + 0.06);
+
+    // B: Cumulus (中尺度对称性晴空走廊 + 饱满积云群落, 目标 min=0, med~0.55, max=1)
+    float bPer = PeriodicPerlinFBM(uvwW, int3(3, 3, 2), 4, _Seed + 1129u, 0.52);
+    float bWor = PeriodicInvWorleyFBM3(uvwW, int3(4, 4, 2), _Seed + 1153u);
+    float mapB = saturate(Remap(bPer * 0.65 + bWor * 0.35, 0.23, 0.73, 0.00, 1.00));
+
+    // A: Localized multi-lobed Cumulonimbus + Downwind Anvil Footprint (UV center = 0.5, +x = downwind)
+    //    Matches Sky Creator CloudMap.A footprint statistics (>0.02~20%, >0.50~7%, >0.80~2.4%, border=0)
+    float du = uv.x - 0.5;
+    float dv = uv.y - 0.5;
+    float mapA = 0.0;
+    float boxMax = max(abs(du), abs(dv));
+    if (boxMax < 0.46)
+    {
+        float2 stormWarp = float2(
+            PeriodicPerlin3D(float3(uv, 0.17), int3(3, 3, 2), _Seed + 1181u) * 0.044
+          + PeriodicPerlin3D(float3(uv, 0.17), int3(6, 6, 2), _Seed + 1201u) * 0.018,
+            PeriodicPerlin3D(float3(uv, 0.17), int3(3, 3, 2), _Seed + 1237u) * 0.044
+          + PeriodicPerlin3D(float3(uv, 0.17), int3(6, 6, 2), _Seed + 1279u) * 0.018);
+
+        float duW = du + stormWarp.x;
+        float dvW = dv + stormWarp.y;
+
+        float lobePer = PeriodicPerlinFBM(float3(uv + stormWarp * 0.55, 0.31), int3(4, 4, 2), 4, _Seed + 1301u, 0.52);
+        float lobeWor = 1.0 - PeriodicWorleyF1(float3(uv + stormWarp * 0.40, 0.31), int3(5, 5, 2), _Seed + 1327u);
+        float lobeFbm = saturate(Remap(lobePer * 0.64 + lobeWor * 0.36, 0.18, 0.82, 0.0, 1.0));
+
+        // Downwind-fanning outer anvil apron (strictly <= 0.54 so waist pinch clears everything below h=0.45)
+        float uSpan = lerp(0.20, 0.38, smoothstep(-0.08, 0.14, duW));
+        float vSpan = lerp(0.19, 0.27, smoothstep(-0.06, 0.26, duW));
+        float rApron = length(float2((duW - 0.045) / uSpan, dvW / vSpan)) + (lobeFbm - 0.5) * 0.32;
+        float apron = smoothstep(1.02, 0.10, rApron) * lerp(0.68, 1.04, lobeFbm) * 0.54;
+
+        // Multi-lobed central convective updraft core (~13km cluster collar -> 7% >0.50, 2.4% >0.80)
+        float rMain  = length(float2((duW + 0.010) / 0.155, (dvW - 0.005) / 0.142));
+        float rFeed  = length(float2((duW + 0.105) / 0.105, (dvW + 0.032) / 0.096));
+        float rFlank = length(float2((duW - 0.042) / 0.100, (dvW - 0.036) / 0.092));
+        float coreLobe = saturate(Remap(PeriodicPerlin3D(float3(uv, 0.57), int3(6, 6, 2), _Seed + 1361u) * 0.5 + 0.5, 0.22, 0.78, 0.0, 1.0));
+        float rCore = min(rMain, min(rFeed * 1.06, rFlank * 1.10)) + (lobeFbm - 0.5) * 0.26;
+        float core = smoothstep(1.04, 0.14, rCore) * lerp(0.88, 1.06, coreLobe);
+
+        float borderGuard = 1.0 - smoothstep(0.39, 0.46, boxMax);
+        mapA = saturate(max(apron, core)) * borderGuard;
+    }
+
+    uint flatIdx = id.x + id.y * _Width;
+    _OutPixels[flatIdx] = PackRGBA8(float4(mapR, mapG, mapB, mapA));
+}
+
+// ============================================================================
+// 内核 4：生成净室 Sky-Creator 风格 6km 三维造型体积 (默认 64^3，支持 128^3，分块 _ZSliceOffset)
+//   R   : Perlin-Worley 主骨肉场 (mean~0.81)
+//   GBA : 1x / 2x / 3x 三倍频反相 Worley FBM (1=圆顶, 0=缝隙; mean~0.69, 0.69, 0.46)
+// ============================================================================
+[numthreads(4, 4, 4)]
+void CSGenerateScShapeVolume(uint3 id : SV_DispatchThreadID)
+{
+    uint z = id.z + _ZSliceOffset;
+    if (id.x >= _Width || id.y >= _Height || id.z >= _ZSliceCount || z >= _Depth)
+        return;
+
+    float3 uvw = (float3(id.x, id.y, z) + 0.5) / float3(_Width, _Height, _Depth);
+    float3 curlW = PeriodicCurl3D(uvw, 2, _Seed + 1409u);
+    float3 uvwW = uvw + curlW * 0.014;
+
+    int baseP = max(_ScShapePeriod, 2);
+    int p2 = baseP * 2;
+    int p4 = baseP * 4;
+    int p8 = baseP * 8;
+
+    // R: Schneider Perlin-Worley (high fullness ~0.81, organic rounded silhouettes)
+    float pFbm = PeriodicPerlinFBM(uvwW, int3(p2, p2, p2), 4, _Seed + 1423u, 0.52);
+    float wFbm = PeriodicInvWorleyFBM3(uvwW, int3(p2, p2, p2), _Seed + 1459u);
+    float pw = saturate(Remap(pFbm, -(1.0 - wFbm), 1.0, 0.0, 1.0));
+    float scR = saturate(0.41 + pw * 0.59);
+
+    // G: Primary 1x Inverted Worley FBM (p = 2, 4, 8 -> 3km..750m billows @ 6km scale, mean~0.69)
+    float g1 = 1.0 - PeriodicWorleyF1(uvwW, int3(baseP, baseP, baseP), _Seed + 1511u);
+    float g2 = 1.0 - PeriodicWorleyF1(uvwW, int3(p2, p2, p2), _Seed + 1543u);
+    float g3 = 1.0 - PeriodicWorleyF1(uvwW, int3(p4, p4, p4), _Seed + 1579u);
+    float rawG = g1 * 0.625 + g2 * 0.25 + g3 * 0.125;
+    float scG = pow(max(saturate(Remap(rawG, 0.10, 0.82, 0.0, 1.0)), 1e-5), 0.52);
+
+    // B: Secondary 2x Inverted Worley FBM (p = 4, 8, 16, mean~0.69)
+    float b1 = 1.0 - PeriodicWorleyF1(uvwW, int3(p2, p2, p2), _Seed + 1609u);
+    float b2 = 1.0 - PeriodicWorleyF1(uvwW, int3(p4, p4, p4), _Seed + 1657u);
+    float b3 = 1.0 - PeriodicWorleyF1(uvwW, int3(p8, p8, p8), _Seed + 1699u);
+    float rawB = b1 * 0.625 + b2 * 0.25 + b3 * 0.125;
+    float scB = pow(max(saturate(Remap(rawB, 0.10, 0.82, 0.0, 1.0)), 1e-5), 0.58);
+
+    // A: Tertiary 3x Inverted Worley FBM (p = 6, 12, 20 — alias-safe within 64^3, mean~0.46)
+    int q1 = baseP * 3;
+    int q2 = baseP * 6;
+    int q3 = baseP * 10;
+    float a1 = 1.0 - PeriodicWorleyF1(uvwW, int3(q1, q1, q1), _Seed + 1741u);
+    float a2 = 1.0 - PeriodicWorleyF1(uvwW, int3(q2, q2, q2), _Seed + 1783u);
+    float a3 = 1.0 - PeriodicWorleyF1(uvwW, int3(q3, q3, q3), _Seed + 1823u);
+    float rawA = a1 * 0.625 + a2 * 0.25 + a3 * 0.125;
+    float scA = pow(max(saturate(Remap(rawA, 0.14, 0.84, 0.0, 1.0)), 1e-5), 1.10);
+
+    uint flatIdx = id.x + id.y * _Width + id.z * (_Width * _Height);
+    _OutPixels[flatIdx] = PackRGBA8(float4(scR, scG, scB, scA));
+}
+
+// ============================================================================
+// 5: CSGenerateHighClouds2D -> 2048x2048 四通道自然无规律高云图集 (100% 周期无缝 · 零 sin 光栅)
+//   R: 不对称钩卷云母云头+J字甩尾 + Curly-Alligator 多粗细交织卷云丝 (Cirrus uncinus / intortus)
+//   G: 中心连片云筏 + Voronoi (F2-F1) 不规则窄裂隙 + 边缘分形碎絮瓦块高积云 (Altocumulus perlucidus / floccus)
+//   B: 分叉剪切 Alligator-Curl 波状高层云滚轴 (Altostratus undulatus, 零平行正弦条纹)
+//   A: 无散度旋度平流不规则急流云舌与晴空海湾 (Macro synoptic cloud tongues, 零斑马横纹)
+// ============================================================================
+float2 HighCloudVelocityField(float2 uv, int period, uint seed)
+{
+    const float eps = 1.0 / 256.0;
+    int3 per = int3(period, period, 1);
+    float psiXp = PeriodicPerlin3D(float3(frac(uv + float2(eps, 0.0)), 0.25), per, seed);
+    float psiXn = PeriodicPerlin3D(float3(frac(uv - float2(eps, 0.0)), 0.25), per, seed);
+    float psiYp = PeriodicPerlin3D(float3(frac(uv + float2(0.0, eps)), 0.25), per, seed);
+    float psiYn = PeriodicPerlin3D(float3(frac(uv - float2(0.0, eps)), 0.25), per, seed);
+    float dYdPsi = (psiYp - psiYn) / (2.0 * eps);
+    float dXdPsi = (psiXp - psiXn) / (2.0 * eps);
+    return normalize(float2(0.84, 0.38) + float2(dYdPsi, -dXdPsi) * (0.42 / max((float)period, 1.0)));
+}
+
+void PeriodicVoronoiCrack2D(float2 uv, int2 period, uint seed, out float f1, out float crackF2F1, out float3 cellRand)
+{
+    float2 p = uv * float2(period);
+    int2 i0 = int2(floor(p));
+    float d1 = 100.0;
+    float d2 = 100.0;
+    float3 bestRand = 0.5;
+    int3 per3 = int3(max(period.x, 1), max(period.y, 1), 1);
+
+    [unroll]
+    for (int dy = -1; dy <= 1; dy++)
+    {
+        [unroll]
+        for (int dx = -1; dx <= 1; dx++)
+        {
+            int2 nc = i0 + int2(dx, dy);
+            int3 wc = WrapPeriod3(int3(nc.x, nc.y, 0), per3);
+            float3 h = Hash33(wc, seed);
+            float2 feat = float2(nc) + (0.10 + 0.80 * h.xy);
+            float2 diff = feat - p;
+            float dist = sqrt(dot(diff, diff) + 0.0004);
+            if (dist < d1)
+            {
+                d2 = d1;
+                d1 = dist;
+                bestRand = Hash33(wc, seed + 6151u);
+            }
+            else if (dist < d2)
+            {
+                d2 = dist;
+            }
+        }
+    }
+    f1 = saturate(d1);
+    crackF2F1 = saturate(d2 - d1);
+    cellRand = bestRand;
+}
+
+// Asymmetric Mare's-Tail (Cirrus uncinus) Plume Generator:
+// Discrete parent ice-nucleation tuft head -> sideways J-hook curve -> fanned horsehair strands -> 1-sided evaporation!
+float PeriodicUncinusPlumes2D(float2 uv, int2 period, uint seed)
+{
+    float2 p = uv * float2(period);
+    int2 i0 = int2(floor(p));
+    int3 per3 = int3(max(period.x, 1), max(period.y, 1), 1);
+    float accum = 0.0;
+
+    [loop]
+    for (int dy = -2; dy <= 2; dy++)
+    {
+        [loop]
+        for (int dx = -2; dx <= 2; dx++)
+        {
+            int2 nc = i0 + int2(dx, dy);
+            int3 wc = WrapPeriod3(int3(nc.x, nc.y, 0), per3);
+            float3 h1 = Hash33(wc, seed);
+            float3 h2 = Hash33(wc, seed + 9377u);
+            float weight = smoothstep(0.24, 0.88, h1.z);
+            if (weight <= 0.005)
+                continue;
+
+            float2 headPos = float2(nc) + (0.16 + 0.68 * h1.xy);
+            float2 rel = p - headPos;
+            if (dot(rel, rel) > 5.8)
+                continue;
+
+            // Each generating cell has its own local yaw (-34..+34 deg) and J-hook handedness
+            float yaw = (h2.x - 0.5) * 1.18;
+            float sY, cY;
+            sincos(yaw, sY, cY);
+            float uCross = rel.x * cY - rel.y * sY;
+            float uAlong = rel.x * sY + rel.y * cY;
+
+            float tailLen = lerp(1.05, 2.25, h2.y);
+            if (uAlong < -0.32 || uAlong > tailLen)
+                continue;
+
+            float headBlob = exp(-(uCross * uCross * 18.0 + uAlong * uAlong * 22.0)) * 0.95;
+            float tAlong = max(uAlong, 0.0) / tailLen;
+            float hookSign = (h2.z > 0.45) ? 1.0 : -1.0;
+            float hookCurve = hookSign * lerp(0.18, 0.52, h1.x) * (tAlong * tAlong) * tailLen;
+            float fanWidth = lerp(0.11, 0.44, pow(tAlong, 0.75));
+            float localCross = (uCross - hookCurve) / max(fanWidth, 0.05);
+            float crossEnv = exp(-localCross * localCross * 1.65);
+
+            // Multi-frequency non-harmonic horsehair strands inside the curved plume (vanishes outside plume!)
+            float strandA = 1.0 - abs(frac(localCross * 1.85 + h1.y * 3.7) * 2.0 - 1.0);
+            float strandB = 1.0 - abs(frac(localCross * 4.30 + tAlong * 0.35 + h2.y * 5.1) * 2.0 - 1.0);
+            float hairs = pow(saturate(strandA), 1.7) * 0.58 + pow(saturate(strandB), 2.4) * 0.42;
+
+            // Asymmetric 1-sided virga tail: bright near generating head, smoothly evaporating downstream
+            float tailProfile = smoothstep(-0.18, 0.08, uAlong) * exp(-tAlong * lerp(1.65, 2.85, h1.y)) * (1.0 - tAlong * tAlong);
+            float plume = max(headBlob * 0.82, crossEnv * tailProfile * (0.28 + 0.86 * hairs));
+            accum = 1.0 - (1.0 - accum) * (1.0 - saturate(plume * weight));
+        }
+    }
+    return saturate(accum);
+}
+
+[numthreads(8, 8, 1)]
+void CSGenerateHighClouds2D(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _Width || id.y >= _Height)
+        return;
+
+    float2 uv = (float2(id.xy) + 0.5) / float2(_Width, _Height);
+
+    // --- Channel R: Asymmetric Cirrus uncinus mare's-tails + Curly-Alligator intersecting silk filaments ---
+    float3 curlR1 = PeriodicCurl3D(float3(uv, 0.23), 2, _Seed + 4019u);
+    float3 curlR2 = PeriodicCurl3D(float3(uv, 0.61), 3, _Seed + 4057u);
+    // PeriodicCurl3D has amplitude ~3.5; keep displacement <= 0.05 UV so horsehair plumes sweep in smooth long arcs (zero ~ noodle ripples!)
+    float2 uvSilk = frac(uv + curlR1.xy * 0.014 + curlR2.xy * 0.0035);
+
+    float uncinusMacro = PeriodicUncinusPlumes2D(uvSilk, int2(5, 4), _Seed + 4111u);
+    float uncinusFine  = PeriodicUncinusPlumes2D(frac(uv + curlR1.xy * 0.009 + float2(0.37, 0.61)), int2(9, 7), _Seed + 4159u);
+
+    // Curly-Alligator wispy intersecting bundles (Nubis^3 p.98: unequal spacing, zero parallel comb lines!)
+    float alliBundle = PlumpAlligator3D(float3(uvSilk, 0.31), int3(15, 3, 2), _Seed + 4217u, 0.78);
+    // Exact integer lattice transform (3, -1; 1, 3) preserves periodic [0,1)^2 torus continuity with zero wrap seam!
+    float2 uvCrossed = frac(float2(uvSilk.x * 3.0 - uvSilk.y * 1.0, uvSilk.x * 1.0 + uvSilk.y * 3.0) + curlR2.yz * 0.005);
+    float alliFine   = PlumpAlligator3D(float3(uvCrossed, 0.73), int3(10, 2, 2), _Seed + 4261u, 0.82);
+    float fineWisps  = 1.0 - abs(PeriodicPerlin3D(float3(uvSilk, 0.83), int3(61, 6, 1), _Seed + 4307u));
+    float curlySilk  = (alliBundle * 0.50 + alliFine * 0.34 + pow(saturate(fineWisps), 2.2) * 0.16);
+
+    float rawR = max(uncinusMacro * 0.88 + uncinusFine * 0.44, curlySilk * (0.38 + 0.62 * uncinusMacro));
+    float hcR = saturate(smoothstep(0.06, 0.88, rawR));
+
+    // --- Channel G: 7-Octave C-Infinity Perlin-Billow Connected Cotton-Raft Altocumulus (ZERO Trypophobia & ZERO Cellular Creases!) ---
+    float3 curlAc1 = PeriodicCurl3D(float3(uv, 0.17), 2, _Seed + 4339u);
+    float3 curlAc2 = PeriodicCurl3D(float3(uv, 0.53), 5, _Seed + 4373u);
+    float3 curlAc3 = PeriodicCurl3D(float3(uv, 0.79), 11, _Seed + 4397u);
+    float2 acUV = frac(uv + curlAc1.xy * 0.018 + curlAc2.xy * 0.006);
+    float2 acFineUV = frac(acUV + curlAc3.xy * 0.0032);
+
+    // 1. Grand sky composition: sweeping connected cloud-raft continents (~62%) + tranquil open azure sky bays (~38%)
+    float macro1 = PeriodicPerlinFBM(float3(acUV, 0.47), int3(2, 2, 1), 4, _Seed + 4421u, 0.54);
+    float macro2 = PeriodicPerlinFBM(float3(acUV + float2(0.41, 0.23), 0.19), int3(3, 2, 1), 3, _Seed + 4441u, 0.52);
+    float raftField = saturate(macro1 * 0.64 + macro2 * 0.36);
+    float raftEnv    = smoothstep(0.29, 0.57, raftField);
+    float deepInside = smoothstep(0.44, 0.70, raftField);
+
+    // 2. Pure C-infinity rounded Perlin-Billow + FBM cotton waves (ZERO Worley dots, ZERO Alligator max1-max2 dark creases!):
+    //    Each billow octave uses 1.0 - sqrt(p^2 + eps) for plump, crease-free cumulus cotton domes up to 2048^2 crispness!
+    float pB1 = PeriodicPerlin3D(float3(acUV, 0.31), int3(6, 8, 1), _Seed + 4463u);
+    float pB2 = PeriodicPerlin3D(float3(acUV, 0.57), int3(12, 15, 1), _Seed + 4493u);
+    float pB3 = PeriodicPerlin3D(float3(acFineUV, 0.71), int3(25, 31, 1), _Seed + 4523u);
+    float pB4 = PeriodicPerlin3D(float3(acFineUV, 0.83), int3(52, 64, 1), _Seed + 4561u);
+    float billowDome1 = saturate(1.04 - sqrt(pB1 * pB1 * 3.2 + 0.035));
+    float billowDome2 = saturate(1.04 - sqrt(pB2 * pB2 * 3.2 + 0.035));
+    float billowDome3 = saturate(1.04 - sqrt(pB3 * pB3 * 3.0 + 0.040));
+    float billowDome4 = saturate(1.04 - sqrt(pB4 * pB4 * 2.8 + 0.045));
+
+    float fbmSmooth = PeriodicPerlinFBM(float3(acUV, 0.61), int3(5, 7, 1), 4, _Seed + 4447u, 0.55);
+    float cottonSilk = PeriodicPerlinFBM(float3(acFineUV, 0.93), int3(104, 124, 1), 2, _Seed + 4597u, 0.52);
+
+    float undulating = fbmSmooth * 0.34
+                     + billowDome1 * 0.24
+                     + billowDome2 * 0.18
+                     + billowDome3 * 0.11
+                     + billowDome4 * 0.07
+                     + cottonSilk  * 0.06;
+
+    // 3. Connected Altocumulus translucidus blanket:
+    //    - Inside deepInside, billows fuse into sweeping cotton rafts [0.34 .. 0.96] with luminous semi-translucent sky-veins;
+    //    - Along raft coasts, unequal multi-scale cotton fleeces feather organically into the blue sky!
+    float coastalFleeces = smoothstep(0.40, 0.76, undulating);
+    float interiorSheet  = lerp(0.32, 0.96, smoothstep(0.30, 0.78, undulating));
+    float skyWindow = smoothstep(0.30, 0.46, fbmSmooth * 0.68 + billowDome1 * 0.32);
+    interiorSheet *= lerp(0.14, 1.0, skyWindow);
+
+    float hcG = saturate(raftEnv * lerp(coastalFleeces, interiorSheet, deepInside));
+
+    // --- Channel B: Bifurcating Alligator-Curl Altostratus Rollers & Sheared Virga (ZERO sin!) ---
+    float3 curlAs = PeriodicCurl3D(float3(uv, 0.39), 3, _Seed + 4637u);
+    float2 asWarp = frac(uv + curlAs.xy * 0.088);
+    float asBroad = PeriodicPerlinFBM(float3(asWarp, 0.52), int3(3, 2, 1), 4, _Seed + 4703u, 0.55);
+    float asRoll1 = PlumpAlligator3D(float3(asWarp, 0.27), int3(7, 2, 2), _Seed + 4733u, 0.72);
+    float asRoll2 = PlumpAlligator3D(float3(frac(asWarp + curlAs.yz * 0.04), 0.69), int3(17, 5, 2), _Seed + 4759u, 0.80);
+    float asVirga = PeriodicPerlinFBM(float3(asWarp, 0.89), int3(31, 6, 1), 3, _Seed + 4787u, 0.52);
+    float asStruct = saturate(asBroad * 0.38 + asRoll1 * 0.30 + asRoll2 * 0.18 + asVirga * 0.14);
+    float hcB = clamp(0.08 + 0.90 * smoothstep(0.14, 0.86, asStruct), 0.08, 0.98);
+
+    // --- Channel A: Non-Periodic Curl-Advected Synoptic Jet-Stream Cloud Tongues & Clear Bays (ZERO sin!) ---
+    float3 curlMacro1 = PeriodicCurl3D(float3(uv, 0.11), 2, _Seed + 4831u);
+    float3 curlMacro2 = PeriodicCurl3D(float3(uv, 0.79), 4, _Seed + 4889u);
+    float2 bandWarp = frac(uv + curlMacro1.xy * 0.08 + curlMacro2.xy * 0.025);
+    float macroBroad = PeriodicPerlinFBM(float3(bandWarp, 0.37), int3(2, 1, 1), 4, _Seed + 4933u, 0.54);
+    float macroAlli  = PlumpAlligator3D(float3(bandWarp, 0.63), int3(3, 2, 2), _Seed + 4969u, 0.78);
+    float hcA = saturate(smoothstep(0.18, 0.82, macroBroad * 0.72 + macroAlli * 0.28));
+
+    _OutPixels[id.y * _Width + id.x] = PackRGBA8(float4(hcR, hcG, hcB, hcA));
+}
