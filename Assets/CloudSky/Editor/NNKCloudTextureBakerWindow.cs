@@ -466,8 +466,10 @@ namespace CloudSky.Editor
             return modified;
         }
 
+        private static Vector2 s_lastMiniMapStrokeUV;
+
         /// <summary>
-        /// 绘制内嵌的局部手绘云图画板（R 挖晴空洞 / G 铺积云 / B 造局部风暴）。
+        /// 绘制内嵌的俯视雷达手绘云图画板（实时显示当前镜头坐标、FOV 视野扇形、距离雷达圈，支持最大 160km 全天穹绘制）。
         /// </summary>
         public static bool DrawCloudPainter(
             CloudSkyUdsClouds sources,
@@ -475,11 +477,16 @@ namespace CloudSky.Editor
             ref int brushMode,
             ref float brushRadius,
             ref float brushStrength,
-            UnityEngine.Object settingsOwner = null)
+            UnityEngine.Object settingsOwner = null,
+            float maxCloudDistance = 70000f,
+            Vector2 windXZ = default)
         {
             if (sources == null || settings == null)
             {
-                EditorGUILayout.HelpBox("请先在三维云层页启用立体体积主云。", MessageType.Info);
+                EditorGUILayout.HelpBox(CloudSkyLoc.Tr(
+                    "请先在三维云层页启用立体体积主云。",
+                    "先に3D雲タブでメイン雲を有効にしてください。",
+                    "Enable the 3D primary cloud layer first."), MessageType.Info);
                 return false;
             }
             if (sources.CloudPaint == null)
@@ -491,18 +498,53 @@ namespace CloudSky.Editor
             if (paintTex == null)
                 return false;
 
+            // 读取当前活动镜头（优先 SceneView 镜头，回退 Camera.main）
+            Camera sceneCam = SceneView.lastActiveSceneView != null ? SceneView.lastActiveSceneView.camera : null;
+            Camera mainCam = Camera.main;
+            Camera activeCam = sceneCam != null ? sceneCam : mainCam;
+            Vector3 camPos = activeCam != null ? activeCam.transform.position : Vector3.zero;
+            Vector2 camXZ = new Vector2(camPos.x, camPos.z);
+            Vector2 lookDirXZ = Vector2.up;
+            float horizHalfFovDeg = 42f;
+            if (activeCam != null)
+            {
+                Vector3 fwd = activeCam.transform.forward;
+                Vector2 f2 = new Vector2(fwd.x, fwd.z);
+                if (f2.sqrMagnitude < 1e-4f)
+                {
+                    Vector3 up3 = activeCam.transform.up;
+                    f2 = new Vector2(up3.x, up3.z);
+                }
+                if (f2.sqrMagnitude > 1e-6f)
+                    lookDirXZ = f2.normalized;
+                float vRad = activeCam.fieldOfView * Mathf.Deg2Rad;
+                float hRad = 2f * Mathf.Atan(Mathf.Tan(vRad * 0.5f) * Mathf.Max(activeCam.aspect, 0.5f));
+                horizHalfFovDeg = Mathf.Clamp(hRad * Mathf.Rad2Deg * 0.5f, 15f, 75f);
+            }
+
             bool modified = false;
-            NNKCloudGuiStyle.BeginCard("俯视局部手绘云图画板 (256×256 RGB)", NNKCloudGuiStyle.AccentGold, "R晴空 · G积云 · B风暴");
-            NNKCloudGuiStyle.DrawMutedNote("R 红色：挖出晴空无云洞 | G 绿色：铺设中等积云带 | B 蓝色：堆积局部浓风暴");
+            NNKCloudGuiStyle.BeginCard(
+                CloudSkyLoc.Tr("俯视雷达手绘云图画板 (实时镜头定位 · 全天穹覆盖)", "トップダウン雲ペイントレーダー", "Top-Down Sky Radar Cloud Painter"),
+                NNKCloudGuiStyle.AccentGold,
+                $"{paintTex.width}×{paintTex.height} · {(settings.CloudPaintWorldSize * 0.001f):0}km");
+            NNKCloudGuiStyle.DrawMutedNote(CloudSkyLoc.Tr(
+                "青色圆点与扇形 = 你当前的镜头位置与视线范围 | R 红：挖晴空洞 · G 绿：铺积云带 · B 蓝：造局部浓云",
+                "水色の点と扇形＝現在のカメラ位置と視界範囲 | R赤:晴天穴 · G緑:積雲帯 · B青:局地嵐雲",
+                "Cyan dot & cone = current camera & FOV | R: Clear Hole · G: Cumulus Belt · B: Local Storm"));
 
             EditorGUI.BeginChangeCheck();
-            bool nextUsePaint = EditorGUILayout.Toggle("启用手绘云图覆盖", settings.UseCloudPaint);
-            float nextOpacity = EditorGUILayout.Slider("手绘干预权重", settings.CloudPaintOpacity, 0f, 1f);
-            Vector2 nextCenter = EditorGUILayout.Vector2Field("画板世界中心 XZ（米）", settings.CloudPaintCenterXZ);
-            float nextSize = EditorGUILayout.Slider("画板世界范围（米）", settings.CloudPaintWorldSize, 6000f, 80000f);
+            bool nextUsePaint = EditorGUILayout.Toggle(
+                CloudSkyLoc.Tr("启用手绘云图覆盖", "手描き雲マップを有効化", "Enable Cloud Paint Override"), settings.UseCloudPaint);
+            float nextOpacity = EditorGUILayout.Slider(
+                CloudSkyLoc.Tr("手绘干预权重", "手描き反映強度", "Paint Blend Weight"), settings.CloudPaintOpacity, 0f, 1f);
+            Vector2 nextCenter = EditorGUILayout.Vector2Field(
+                CloudSkyLoc.Tr("画板世界中心 XZ (m)", "キャンバス中心 XZ (m)", "Canvas Center XZ (m)"), settings.CloudPaintCenterXZ);
+            float nextSize = EditorGUILayout.Slider(
+                CloudSkyLoc.Tr("画板世界范围 (m)", "キャンバス範囲 (m)", "Canvas World Span (m)"),
+                Mathf.Clamp(settings.CloudPaintWorldSize, 6000f, 160000f), 6000f, 160000f);
             if (EditorGUI.EndChangeCheck())
             {
-                if (settingsOwner != null) Undo.RecordObject(settingsOwner, "Edit NNK-Cloud Paint Settings");
+                if (settingsOwner != null) Undo.RecordObject(settingsOwner, "Edit CloudSky Paint Settings");
                 settings.UseCloudPaint = nextUsePaint;
                 settings.CloudPaintOpacity = nextOpacity;
                 settings.CloudPaintCenterXZ = nextCenter;
@@ -510,38 +552,96 @@ namespace CloudSky.Editor
                 modified = true;
             }
 
+            // 快捷定位与尺幅预设栏（彻底解决“只能画头顶一小块”与“找不到当前镜头”）
+            GUILayout.Space(2f);
+            using (new EditorGUILayout.HorizontalScope())
+            {
+                if (NNKCloudGuiStyle.DrawSecondaryButton(CloudSkyLoc.Content(
+                    "📍 中心对齐当前镜头", "📍 カメラ位置へ中心移動", "📍 Center on Camera",
+                    "将画板世界中心 XZ 一键移到当前 Scene 镜头脚下",
+                    "キャンバスの中心を現在のカメラXZ座標に合わせます",
+                    "Snap CloudPaintCenterXZ to the current camera XZ position"), 21f))
+                {
+                    if (settingsOwner != null) Undo.RecordObject(settingsOwner, "Center Cloud Paint on Camera");
+                    settings.CloudPaintCenterXZ = new Vector2(Mathf.Round(camXZ.x), Mathf.Round(camXZ.y));
+                    modified = true;
+                }
+                if (NNKCloudGuiStyle.DrawSecondaryButton(CloudSkyLoc.Content(
+                    "近景 30km", "近景 30km", "Near 30km"), 21f))
+                {
+                    if (settingsOwner != null) Undo.RecordObject(settingsOwner, "Set Cloud Paint 30km");
+                    settings.CloudPaintWorldSize = 30000f;
+                    modified = true;
+                }
+                if (NNKCloudGuiStyle.DrawSecondaryButton(CloudSkyLoc.Content(
+                    "广域 80km", "広域 80km", "Wide 80km"), 21f))
+                {
+                    if (settingsOwner != null) Undo.RecordObject(settingsOwner, "Set Cloud Paint 80km");
+                    settings.CloudPaintWorldSize = 80000f;
+                    modified = true;
+                }
+                float fullDomeSize = Mathf.Clamp(Mathf.Round(maxCloudDistance * 2f / 1000f) * 1000f, 80000f, 160000f);
+                if (NNKCloudGuiStyle.DrawSecondaryButton(CloudSkyLoc.Content(
+                    $"全天穹 {(fullDomeSize * 0.001f):0}km", $"全天球 {(fullDomeSize * 0.001f):0}km", $"Full Sky {(fullDomeSize * 0.001f):0}km",
+                    "将画板范围扩展至覆盖整个最大云层视距直径，连地平线远景云也能直接手绘！",
+                    "雲の最大描画距離全体をカバーする広さに拡大します",
+                    "Expand canvas to cover the entire MaxCloudDistance horizon diameter"), 21f))
+                {
+                    if (settingsOwner != null) Undo.RecordObject(settingsOwner, "Set Cloud Paint Full Dome");
+                    settings.CloudPaintCenterXZ = new Vector2(Mathf.Round(camXZ.x), Mathf.Round(camXZ.y));
+                    settings.CloudPaintWorldSize = fullDomeSize;
+                    modified = true;
+                }
+            }
+
             GUILayout.Space(4f);
-            brushMode = GUILayout.SelectionGrid(brushMode,
-                new[] { "擦除干预", "R · 挖晴空洞", "G · 铺积云带", "B · 造局部风暴" }, 2);
-            brushRadius = EditorGUILayout.Slider("画笔半径", brushRadius, 0.02f, 0.30f);
-            brushStrength = EditorGUILayout.Slider("单笔浓度", brushStrength, 0.10f, 1.0f);
+            brushMode = GUILayout.SelectionGrid(brushMode, new[]
+            {
+                CloudSkyLoc.Tr("橡皮擦（恢复自然云）", "消しゴム（自然雲へ戻す）", "Eraser (Natural)"),
+                CloudSkyLoc.Tr("R · 挖出晴空洞", "R · 晴天ホール", "R · Clear Sky Hole"),
+                CloudSkyLoc.Tr("G · 铺设积云带", "G · 積雲ベルト", "G · Cumulus Belt"),
+                CloudSkyLoc.Tr("B · 堆积局部浓云", "B · 局地嵐雲", "B · Local Storm")
+            }, 2);
+            float worldBrushRadiusKm = brushRadius * settings.CloudPaintWorldSize * 0.001f;
+            brushRadius = EditorGUILayout.Slider(
+                $"{CloudSkyLoc.Tr("画笔半径", "ブラシ半径", "Brush Radius")} (~{worldBrushRadiusKm:0.1} km)", brushRadius, 0.015f, 0.30f);
+            brushStrength = EditorGUILayout.Slider(
+                CloudSkyLoc.Tr("单笔浓度", "ブラシ濃度", "Brush Strength"), brushStrength, 0.10f, 1.0f);
 
             using (new EditorGUILayout.HorizontalScope())
             {
-                if (GUILayout.Button("清空画板", GUILayout.Height(22f)))
+                if (GUILayout.Button(CloudSkyLoc.Tr("清空画板", "クリア", "Clear Canvas"), GUILayout.Height(22f)))
                 {
-                    Undo.RegisterCompleteObjectUndo(paintTex, "Clear NNK-Cloud Paint");
+                    Undo.RegisterCompleteObjectUndo(paintTex, "Clear CloudSky Paint");
                     ClearPaintTexture(paintTex);
                     modified = true;
                 }
-                if (GUILayout.Button("示例：破云晴空洞", GUILayout.Height(22f)))
+                if (GUILayout.Button(CloudSkyLoc.Tr("示例：镜头前方破云晴空洞", "例：視界前方に晴天穴", "Demo: Clear Hole Ahead"), GUILayout.Height(22f)))
                 {
-                    Undo.RegisterCompleteObjectUndo(paintTex, "Preset NNK-Cloud Clear Hole");
-                    if (settingsOwner != null) Undo.RecordObject(settingsOwner, "Preset NNK-Cloud Clear Hole");
+                    Undo.RegisterCompleteObjectUndo(paintTex, "Preset CloudSky Clear Hole");
+                    if (settingsOwner != null) Undo.RecordObject(settingsOwner, "Preset CloudSky Clear Hole");
                     ClearPaintTexture(paintTex);
-                    StampRadialBrush(paintTex, new Vector2(0.5f, 0.54f), 0.22f, 1.0f, new Color(1f, 0f, 0f, 1f));
+                    settings.CloudPaintCenterXZ = new Vector2(Mathf.Round(camXZ.x), Mathf.Round(camXZ.y));
+                    if (settings.CloudPaintWorldSize < 60000f) settings.CloudPaintWorldSize = 80000f;
+                    Vector2 aheadWorld = camXZ + lookDirXZ * Mathf.Min(9000f, settings.CloudPaintWorldSize * 0.20f);
+                    Vector2 aheadUV = WorldXZToPaintUV(aheadWorld, settings.CloudPaintCenterXZ, settings.CloudPaintWorldSize);
+                    StampRadialBrush(paintTex, aheadUV, 0.18f, 1.0f, new Color(1f, 0f, 0f, 1f));
                     settings.UseV11CoverageSlider = true;
                     settings.CloudCoverage = 7.6f;
                     settings.CloudDensity = settings.GetEffectiveInternalDensity();
                     settings.UseCloudPaint = true;
                     modified = true;
                 }
-                if (GUILayout.Button("示例：独立局部风暴", GUILayout.Height(22f)))
+                if (GUILayout.Button(CloudSkyLoc.Tr("示例：镜头前方局部风暴", "例：視界前方に局地嵐雲", "Demo: Storm Ahead"), GUILayout.Height(22f)))
                 {
-                    Undo.RegisterCompleteObjectUndo(paintTex, "Preset NNK-Cloud Local Storm");
-                    if (settingsOwner != null) Undo.RecordObject(settingsOwner, "Preset NNK-Cloud Local Storm");
+                    Undo.RegisterCompleteObjectUndo(paintTex, "Preset CloudSky Local Storm");
+                    if (settingsOwner != null) Undo.RecordObject(settingsOwner, "Preset CloudSky Local Storm");
                     ClearPaintTexture(paintTex);
-                    StampRadialBrush(paintTex, new Vector2(0.62f, 0.68f), 0.20f, 1.0f, new Color(0f, 0f, 1f, 1f));
+                    settings.CloudPaintCenterXZ = new Vector2(Mathf.Round(camXZ.x), Mathf.Round(camXZ.y));
+                    if (settings.CloudPaintWorldSize < 60000f) settings.CloudPaintWorldSize = 80000f;
+                    Vector2 aheadWorld = camXZ + lookDirXZ * Mathf.Min(14000f, settings.CloudPaintWorldSize * 0.24f);
+                    Vector2 aheadUV = WorldXZToPaintUV(aheadWorld, settings.CloudPaintCenterXZ, settings.CloudPaintWorldSize);
+                    StampRadialBrush(paintTex, aheadUV, 0.18f, 1.0f, new Color(0f, 0f, 1f, 1f));
                     settings.UseV11CoverageSlider = true;
                     settings.CloudCoverage = 1.6f;
                     settings.CloudDensity = settings.GetEffectiveInternalDensity();
@@ -550,36 +650,282 @@ namespace CloudSky.Editor
                 }
             }
 
-            GUILayout.Space(6f);
-            Rect canvasRect = GUILayoutUtility.GetAspectRect(1f, GUILayout.MaxWidth(260f));
-            GUI.DrawTexture(canvasRect, paintTex, ScaleMode.StretchToFill, false);
-            EditorGUI.DrawRect(new Rect(canvasRect.center.x - 6f, canvasRect.center.y - 0.5f, 12f, 1f), new Color(1f, 1f, 1f, 0.5f));
-            EditorGUI.DrawRect(new Rect(canvasRect.center.x - 0.5f, canvasRect.center.y - 6f, 1f, 12f), new Color(1f, 1f, 1f, 0.5f));
-
-            Event e = Event.current;
-            if ((e.type == EventType.MouseDown || e.type == EventType.MouseDrag) && e.button == 0 && canvasRect.Contains(e.mousePosition))
+            // 全屏游戏级大地图主入口按钮
+            if (NNKCloudGuiStyle.DrawAccentButton(
+                CloudSkyLoc.Tr("🗺 按 M 打开全屏「天穹战术气象大地图」（支持滚轮缩放 / 地形轮廓 / 双击看云）",
+                    "🗺 [M] 全画面「スカイ戦術気象マップ」を開く（ズーム・地形・ダブルクリック視線移動）",
+                    "🗺 Open Full-Screen Sky Tactical Map [M] (Zoom / World Blueprint / Double-Click Look)"),
+                NNKCloudGuiStyle.AccentPrimary, 30f))
             {
-                if (e.type == EventType.MouseDown)
-                {
-                    Undo.RegisterCompleteObjectUndo(paintTex, "Paint NNK-Cloud");
-                    if (settingsOwner != null && !settings.UseCloudPaint)
-                        Undo.RecordObject(settingsOwner, "Enable NNK-Cloud Paint");
-                }
-                Vector2 uv = new Vector2(
-                    (e.mousePosition.x - canvasRect.xMin) / canvasRect.width,
-                    1f - (e.mousePosition.y - canvasRect.yMin) / canvasRect.height);
-                Color targetCol = Color.black;
-                if (brushMode == 1) targetCol = new Color(1f, 0f, 0f, 1f);
-                else if (brushMode == 2) targetCol = new Color(0f, 1f, 0f, 1f);
-                else if (brushMode == 3) targetCol = new Color(0f, 0f, 1f, 1f);
-                float str = e.type == EventType.MouseDrag ? brushStrength * 0.35f : brushStrength;
-                StampRadialBrush(paintTex, uv, brushRadius, str, targetCol);
-                settings.UseCloudPaint = true;
-                e.Use();
-                modified = true;
+                CloudSkyTacticalMapWindow.OpenForProfile(settingsOwner as CloudSkyProfile);
             }
+
+            GUILayout.Space(6f);
+            float maxCanvasPx = Mathf.Clamp(EditorGUIUtility.currentViewWidth - 56f, 240f, 380f);
+            using (new EditorGUILayout.HorizontalScope())
+            {
+                GUILayout.FlexibleSpace();
+                Rect canvasRect = GUILayoutUtility.GetRect(maxCanvasPx, maxCanvasPx, GUILayout.Width(maxCanvasPx), GUILayout.Height(maxCanvasPx));
+                var ownerProfile = settingsOwner as CloudSkyProfile;
+                if (ownerProfile != null)
+                {
+                    EditorGUI.DrawRect(new Rect(canvasRect.x - 1f, canvasRect.y - 1f, canvasRect.width + 2f, canvasRect.height + 2f),
+                        new Color(0.24f, 0.42f, 0.62f, 0.90f));
+                    int mappedTool = brushMode == 0 ? 5 : brushMode;
+                    CloudSkyTacticalMapWindow.RenderMiniMapPreview(canvasRect, ownerProfile, settings, paintTex,
+                        activeCam, camXZ, lookDirXZ, horizHalfFovDeg, mappedTool, brushRadius);
+                }
+                else
+                {
+                    DrawRadarCanvasOverlay(canvasRect, paintTex, settings, camXZ, lookDirXZ, horizHalfFovDeg, mainCam, maxCloudDistance, windXZ, brushMode, brushRadius);
+                }
+
+                Event e = Event.current;
+                if (e != null && canvasRect.Contains(e.mousePosition))
+                {
+                    if (e.type == EventType.MouseMove)
+                        HandleUtility.Repaint();
+
+                    if (e.type == EventType.MouseDown && e.button == 0 && ((e.modifiers & EventModifiers.Alt) != 0 || e.clickCount == 2))
+                    {
+                        Vector2 clickUV = new Vector2(
+                            (e.mousePosition.x - canvasRect.xMin) / canvasRect.width,
+                            1f - (e.mousePosition.y - canvasRect.yMin) / canvasRect.height);
+                        Vector2 clickWorld = settings.CloudPaintCenterXZ + (clickUV - new Vector2(0.5f, 0.5f)) * settings.CloudPaintWorldSize;
+                        SceneView sv = SceneView.lastActiveSceneView;
+                        if (sv != null && sv.camera != null)
+                        {
+                            Vector3 cp = sv.camera.transform.position;
+                            float cloudY = ownerProfile != null ? (ownerProfile.CloudBase + ownerProfile.CloudThickness * 0.32f) : 1000f;
+                            Vector3 dir = new Vector3(clickWorld.x, Mathf.Max(cloudY, cp.y + 80f), clickWorld.y) - cp;
+                            if (dir.sqrMagnitude > 1f)
+                            {
+                                sv.LookAtDirect(cp + dir.normalized * sv.cameraDistance, Quaternion.LookRotation(dir.normalized, Vector3.up));
+                                sv.Repaint();
+                            }
+                        }
+                        e.Use();
+                    }
+                    else if ((e.type == EventType.MouseDown || e.type == EventType.MouseDrag) && e.button == 0)
+                    {
+                        Vector2 uv = new Vector2(
+                            (e.mousePosition.x - canvasRect.xMin) / canvasRect.width,
+                            1f - (e.mousePosition.y - canvasRect.yMin) / canvasRect.height);
+                        if (e.type == EventType.MouseDown)
+                        {
+                            Undo.RegisterCompleteObjectUndo(paintTex, "Paint CloudSky Canvas");
+                            if (settingsOwner != null && !settings.UseCloudPaint)
+                                Undo.RecordObject(settingsOwner, "Enable CloudSky Paint");
+                            s_lastMiniMapStrokeUV = uv;
+                        }
+                        int mappedTool = brushMode == 0 ? 5 : brushMode;
+                        CloudSkyTacticalMapWindow.ApplyToolAtUV(paintTex, s_lastMiniMapStrokeUV, uv, brushRadius, brushStrength, mappedTool, e.type == EventType.MouseDrag);
+                        s_lastMiniMapStrokeUV = uv;
+                        settings.UseCloudPaint = true;
+                        e.Use();
+                        modified = true;
+                    }
+                }
+                GUILayout.FlexibleSpace();
+            }
+
+            // 实时镜头与鼠标雷达读数栏
+            float camDistFromCenterKm = Vector2.Distance(camXZ, settings.CloudPaintCenterXZ) * 0.001f;
+            bool camInside = Mathf.Abs(camXZ.x - settings.CloudPaintCenterXZ.x) <= settings.CloudPaintWorldSize * 0.5f
+                          && Mathf.Abs(camXZ.y - settings.CloudPaintCenterXZ.y) <= settings.CloudPaintWorldSize * 0.5f;
+            string camStatus = camInside
+                ? CloudSkyLoc.Tr(
+                    $"当前镜头 XZ: ({camXZ.x:0}, {camXZ.y:0}) m  |  画板半径: ±{(settings.CloudPaintWorldSize * 0.0005f):0.0} km",
+                    $"カメラ XZ: ({camXZ.x:0}, {camXZ.y:0}) m  |  半径: ±{(settings.CloudPaintWorldSize * 0.0005f):0.0} km",
+                    $"Camera XZ: ({camXZ.x:0}, {camXZ.y:0}) m  |  Span Radius: ±{(settings.CloudPaintWorldSize * 0.0005f):0.0} km")
+                : CloudSkyLoc.Tr(
+                    $"⚠ 当前镜头距画板中心 {camDistFromCenterKm:0.1} km（已超出画板边界，点击上方「📍 中心对齐当前镜头」即可拉回）",
+                    $"⚠ カメラがキャンバス外 ({camDistFromCenterKm:0.1} km) にあります。「📍 カメラ位置へ中心移動」を押してください",
+                    $"⚠ Camera is {camDistFromCenterKm:0.1} km from canvas center (outside bounds — click '📍 Center on Camera')");
+            NNKCloudGuiStyle.DrawMutedNote(camStatus);
+
             NNKCloudGuiStyle.EndCard();
             return modified;
+        }
+
+        private static Vector2 WorldXZToPaintUV(Vector2 worldXZ, Vector2 centerXZ, float worldSize)
+        {
+            float span = Mathf.Max(worldSize, 100f);
+            return new Vector2(
+                (worldXZ.x - centerXZ.x) / span + 0.5f,
+                (worldXZ.y - centerXZ.y) / span + 0.5f);
+        }
+
+        private static Vector2 PaintUVToLocalCanvas(Vector2 uv, float width, float height)
+        {
+            return new Vector2(uv.x * width, (1f - uv.y) * height);
+        }
+
+        private static void DrawRadarCanvasOverlay(
+            Rect canvasRect,
+            Texture2D paintTex,
+            CloudSkyUdsSettings settings,
+            Vector2 camXZ,
+            Vector2 lookDirXZ,
+            float horizHalfFovDeg,
+            Camera mainCam,
+            float maxCloudDistance,
+            Vector2 windXZ,
+            int brushMode,
+            float brushRadius)
+        {
+            // 外框与底图
+            EditorGUI.DrawRect(new Rect(canvasRect.x - 1f, canvasRect.y - 1f, canvasRect.width + 2f, canvasRect.height + 2f),
+                new Color(0.22f, 0.30f, 0.40f, 0.95f));
+            GUI.DrawTexture(canvasRect, paintTex, ScaleMode.StretchToFill, false);
+
+            if (Event.current == null || Event.current.type != EventType.Repaint)
+                return;
+
+            float w = canvasRect.width;
+            float h = canvasRect.height;
+            float worldSpan = Mathf.Max(settings.CloudPaintWorldSize, 1000f);
+            float pxPerMeter = w / worldSpan;
+
+            GUI.BeginClip(canvasRect);
+            Handles.BeginGUI();
+            Color prevHandleCol = Handles.color;
+            try
+            {
+                // 1. 四象限网格细线
+                Color gridCol = new Color(1f, 1f, 1f, 0.08f);
+                EditorGUI.DrawRect(new Rect(w * 0.25f, 0f, 1f, h), gridCol);
+                EditorGUI.DrawRect(new Rect(w * 0.50f, 0f, 1f, h), new Color(1f, 1f, 1f, 0.14f));
+                EditorGUI.DrawRect(new Rect(w * 0.75f, 0f, 1f, h), gridCol);
+                EditorGUI.DrawRect(new Rect(0f, h * 0.25f, w, 1f), gridCol);
+                EditorGUI.DrawRect(new Rect(0f, h * 0.50f, w, 1f), new Color(1f, 1f, 1f, 0.14f));
+                EditorGUI.DrawRect(new Rect(0f, h * 0.75f, w, 1f), gridCol);
+
+                Vector2 camUV = WorldXZToPaintUV(camXZ, settings.CloudPaintCenterXZ, worldSpan);
+                Vector2 camPt = PaintUVToLocalCanvas(camUV, w, h);
+
+                // 2. 以当前镜头为圆心的同心距离雷达圈 + 最大云层视距圈
+                float[] ringKmCandidates = worldSpan <= 36000f
+                    ? new[] { 5f, 10f, 15f }
+                    : (worldSpan <= 90000f ? new[] { 10f, 25f, 40f } : new[] { 15f, 35f, 70f });
+
+                GUIStyle miniTag = EditorStyles.miniLabel;
+                foreach (float rKm in ringKmCandidates)
+                {
+                    float rPx = rKm * 1000f * pxPerMeter;
+                    if (rPx < 18f || rPx > w * 0.95f) continue;
+                    Handles.color = new Color(0.56f, 0.82f, 1f, 0.20f);
+                    Handles.DrawWireDisc(new Vector3(camPt.x, camPt.y, 0f), Vector3.forward, rPx);
+                    GUI.Label(new Rect(camPt.x + 3f, camPt.y - rPx + 1f, 52f, 15f), $"{rKm:0}km", miniTag);
+                }
+
+                float horizonPx = Mathf.Max(maxCloudDistance, 12000f) * pxPerMeter;
+                if (horizonPx >= 24f && horizonPx <= w * 0.98f)
+                {
+                    Handles.color = new Color(0.98f, 0.78f, 0.32f, 0.32f);
+                    Handles.DrawWireDisc(new Vector3(camPt.x, camPt.y, 0f), Vector3.forward, horizonPx);
+                }
+
+                // 3. 主相机 (Main Camera / 出生点参考) 标记（若与当前 Scene 镜头不重合）
+                if (mainCam != null)
+                {
+                    Vector2 mainXZ = new Vector2(mainCam.transform.position.x, mainCam.transform.position.z);
+                    if (Vector2.Distance(mainXZ, camXZ) > worldSpan * 0.015f)
+                    {
+                        Vector2 mPt = PaintUVToLocalCanvas(WorldXZToPaintUV(mainXZ, settings.CloudPaintCenterXZ, worldSpan), w, h);
+                        Handles.color = new Color(0.98f, 0.82f, 0.28f, 0.90f);
+                        Handles.DrawSolidDisc(new Vector3(mPt.x, mPt.y, 0f), Vector3.forward, 3.5f);
+                        GUI.Label(new Rect(mPt.x + 5f, mPt.y - 7f, 46f, 15f), "MainCam", miniTag);
+                    }
+                }
+
+                // 4. 当前活动镜头视线扇形 (FOV Frustum Cone) + 中心箭头 + 定位发光点
+                Vector2 guiLook = new Vector2(lookDirXZ.x, -lookDirXZ.y).normalized;
+                float coneReachPx = Mathf.Clamp(Mathf.Min(maxCloudDistance * pxPerMeter, w * 0.62f), 48f, w * 0.85f);
+                const int fanSegs = 18;
+                Vector3 origin3 = new Vector3(camPt.x, camPt.y, 0f);
+                Color fanFill = new Color(0.22f, 0.78f, 0.98f, 0.16f);
+                for (int s = 0; s < fanSegs; s++)
+                {
+                    float a0 = Mathf.Lerp(-horizHalfFovDeg, horizHalfFovDeg, (float)s / fanSegs) * Mathf.Deg2Rad;
+                    float a1 = Mathf.Lerp(-horizHalfFovDeg, horizHalfFovDeg, (float)(s + 1) / fanSegs) * Mathf.Deg2Rad;
+                    Vector2 d0 = Rotate2D(guiLook, a0) * coneReachPx;
+                    Vector2 d1 = Rotate2D(guiLook, a1) * coneReachPx;
+                    Handles.color = fanFill;
+                    Handles.DrawAAConvexPolygon(origin3,
+                        new Vector3(camPt.x + d0.x, camPt.y + d0.y, 0f),
+                        new Vector3(camPt.x + d1.x, camPt.y + d1.y, 0f));
+                }
+
+                Vector2 leftEdge = Rotate2D(guiLook, -horizHalfFovDeg * Mathf.Deg2Rad) * coneReachPx;
+                Vector2 rightEdge = Rotate2D(guiLook, horizHalfFovDeg * Mathf.Deg2Rad) * coneReachPx;
+                Handles.color = new Color(0.32f, 0.86f, 1.0f, 0.72f);
+                Handles.DrawAAPolyLine(2f, origin3, new Vector3(camPt.x + leftEdge.x, camPt.y + leftEdge.y, 0f));
+                Handles.DrawAAPolyLine(2f, origin3, new Vector3(camPt.x + rightEdge.x, camPt.y + rightEdge.y, 0f));
+
+                // 视线正前中轴虚线/箭头
+                Vector2 fwdTip = camPt + guiLook * (coneReachPx * 0.82f);
+                Handles.color = new Color(0.55f, 0.94f, 1.0f, 0.92f);
+                Handles.DrawAAPolyLine(2.4f, origin3, new Vector3(fwdTip.x, fwdTip.y, 0f));
+
+                // 镜头位置外圈 + 实心点
+                Handles.color = new Color(0.06f, 0.12f, 0.18f, 0.95f);
+                Handles.DrawSolidDisc(origin3, Vector3.forward, 6.2f);
+                Handles.color = new Color(0.28f, 0.90f, 1.0f, 1.0f);
+                Handles.DrawSolidDisc(origin3, Vector3.forward, 4.4f);
+
+                // 5. 右上角风向小箭头 + 东南西北方位标
+                GUI.Label(new Rect(w * 0.5f - 18f, 2f, 42f, 16f), "N (+Z)", miniTag);
+                GUI.Label(new Rect(w * 0.5f - 16f, h - 17f, 42f, 16f), "S (-Z)", miniTag);
+                GUI.Label(new Rect(4f, h * 0.5f - 8f, 42f, 16f), "W (-X)", miniTag);
+                GUI.Label(new Rect(w - 38f, h * 0.5f - 8f, 36f, 16f), "E (+X)", miniTag);
+
+                if (windXZ.sqrMagnitude > 1e-4f)
+                {
+                    Vector2 wGui = new Vector2(windXZ.x, -windXZ.y).normalized;
+                    Vector2 wCenter = new Vector2(w - 28f, 24f);
+                    Handles.color = new Color(0.75f, 0.88f, 1f, 0.78f);
+                    Handles.DrawWireDisc(new Vector3(wCenter.x, wCenter.y, 0f), Vector3.forward, 13f);
+                    Handles.DrawAAPolyLine(2.2f,
+                        new Vector3(wCenter.x - wGui.x * 9f, wCenter.y - wGui.y * 9f, 0f),
+                        new Vector3(wCenter.x + wGui.x * 9f, wCenter.y + wGui.y * 9f, 0f));
+                    Handles.DrawSolidDisc(new Vector3(wCenter.x + wGui.x * 9f, wCenter.y + wGui.y * 9f, 0f), Vector3.forward, 2.6f);
+                    GUI.Label(new Rect(w - 44f, 37f, 42f, 15f), CloudSkyLoc.Tr("风向", "風向", "Wind"), miniTag);
+                }
+
+                // 6. 鼠标悬停画笔预览圈与距离提示
+                Vector2 localMouse = Event.current.mousePosition;
+                if (localMouse.x >= 0f && localMouse.x <= w && localMouse.y >= 0f && localMouse.y <= h)
+                {
+                    Color ringCol = Color.white;
+                    if (brushMode == 1) ringCol = new Color(1f, 0.38f, 0.38f, 0.92f);
+                    else if (brushMode == 2) ringCol = new Color(0.38f, 0.96f, 0.52f, 0.92f);
+                    else if (brushMode == 3) ringCol = new Color(0.42f, 0.68f, 1f, 0.92f);
+                    Handles.color = ringCol;
+                    Handles.DrawWireDisc(new Vector3(localMouse.x, localMouse.y, 0f), Vector3.forward, brushRadius * w);
+
+                    Vector2 hoverUV = new Vector2(localMouse.x / w, 1f - localMouse.y / h);
+                    Vector2 hoverWorld = settings.CloudPaintCenterXZ + (hoverUV - new Vector2(0.5f, 0.5f)) * worldSpan;
+                    float distKm = Vector2.Distance(hoverWorld, camXZ) * 0.001f;
+                    EditorGUI.DrawRect(new Rect(4f, h - 34f, 168f, 16f), new Color(0.05f, 0.08f, 0.12f, 0.78f));
+                    GUI.Label(new Rect(8f, h - 35f, 164f, 16f),
+                        CloudSkyLoc.Tr($"光标距镜头: {distKm:0.1} km", $"カメラ距離: {distKm:0.1} km", $"Cursor Dist: {distKm:0.1} km"),
+                        miniTag);
+                }
+            }
+            finally
+            {
+                Handles.color = prevHandleCol;
+                Handles.EndGUI();
+                GUI.EndClip();
+            }
+        }
+
+        private static Vector2 Rotate2D(Vector2 v, float rad)
+        {
+            float c = Mathf.Cos(rad);
+            float s = Mathf.Sin(rad);
+            return new Vector2(v.x * c - v.y * s, v.x * s + v.y * c);
         }
 
         // ====================================================================
@@ -956,9 +1302,24 @@ namespace CloudSky.Editor
             return paintTex;
         }
 
+        public static bool EnsurePaintTextureReadable(Texture2D tex)
+        {
+            if (tex == null) return false;
+            if (tex.isReadable) return true;
+            string assetPath = AssetDatabase.GetAssetPath(tex);
+            if (!string.IsNullOrEmpty(assetPath) && AssetImporter.GetAtPath(assetPath) is TextureImporter importer)
+            {
+                importer.isReadable = true;
+                importer.textureCompression = TextureImporterCompression.Uncompressed;
+                importer.sRGBTexture = false;
+                importer.SaveAndReimport();
+            }
+            return tex.isReadable;
+        }
+
         public static void ClearPaintTexture(Texture2D tex)
         {
-            if (tex == null) return;
+            if (!EnsurePaintTextureReadable(tex)) return;
             var pixels = new Color32[tex.width * tex.height];
             var clear = new Color32(0, 0, 0, 255);
             for (int i = 0; i < pixels.Length; i++) pixels[i] = clear;
@@ -969,7 +1330,7 @@ namespace CloudSky.Editor
 
         public static void StampRadialBrush(Texture2D tex, Vector2 centerUV, float radius, float strength, Color targetColor)
         {
-            if (tex == null) return;
+            if (!EnsurePaintTextureReadable(tex)) return;
             int w = tex.width, h = tex.height;
             Color32[] pixels = tex.GetPixels32(0);
             int cx = Mathf.RoundToInt(centerUV.x * w);
@@ -983,11 +1344,17 @@ namespace CloudSky.Editor
             {
                 float d = Vector2.Distance(new Vector2(x, y), new Vector2(cx, cy)) / rPx;
                 if (d >= 1f) continue;
+                // 画板最外框 4% 像素自动平滑羽化归零，防止画到边界时在远方天际留下方形硬切边
+                float uEdge = Mathf.Min((float)x / Mathf.Max(w - 1, 1), (float)(w - 1 - x) / Mathf.Max(w - 1, 1));
+                float vEdge = Mathf.Min((float)y / Mathf.Max(h - 1, 1), (float)(h - 1 - y) / Mathf.Max(h - 1, 1));
+                float borderFeather = Mathf.SmoothStep(0f, 1f, Mathf.Clamp01(Mathf.Min(uEdge, vEdge) / 0.04f));
+
                 float falloff = (1f - d * d);
                 float alpha = Mathf.Clamp01(falloff * falloff * strength);
                 int idx = y * w + x;
                 Color cur = pixels[idx];
-                Color next = Color.Lerp(cur, targetColor, alpha);
+                Color effTarget = targetColor * borderFeather;
+                Color next = Color.Lerp(cur, effTarget, alpha) * borderFeather + Color.black * (1f - borderFeather);
                 next.a = 1f;
                 pixels[idx] = next;
             }

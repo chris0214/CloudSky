@@ -101,6 +101,28 @@ namespace CloudSky.Editor
         private string error;
         private ScenePreviewState original;
         private Material previousPublishedSkybox;
+        private static CloudSkyAuthoringWindow s_liveInstance;
+
+        internal CloudSkyProfile ActiveProfile => profile;
+
+        internal static CloudSkyProfile GetEffectivePreviewProfile(CloudSkyProfile target, out double animSeconds)
+        {
+            if (s_liveInstance != null && s_liveInstance.previewEnabled && s_liveInstance.profile == target)
+            {
+                animSeconds = s_liveInstance.animationTime;
+                return s_liveInstance.runtimeProfile != null ? s_liveInstance.runtimeProfile : target;
+            }
+            animSeconds = target != null ? target.AnimationTimeSeconds : 0d;
+            return target;
+        }
+
+        internal void NotifyExternalProfileChanged()
+        {
+            if (serializedProfile != null)
+                serializedProfile.Update();
+            needsRefresh = true;
+            Repaint();
+        }
 
         private static bool ExpertMode
         {
@@ -301,6 +323,7 @@ namespace CloudSky.Editor
         // =====================================================================
         private void OnEnable()
         {
+            s_liveInstance = this;
             titleContent = new GUIContent("CloudSky Studio");
             lastTick = EditorApplication.timeSinceStartup;
             EditorApplication.update += Tick;
@@ -312,12 +335,15 @@ namespace CloudSky.Editor
             EditorSceneManager.sceneSaved += OnSceneSaved;
             EditorSceneManager.sceneClosing += OnSceneClosing;
             EditorSceneManager.activeSceneChangedInEditMode += OnActiveSceneChanged;
+            SceneView.duringSceneGui += OnSceneGUIForPainterRadar;
             if (resumeAfterReload)
                 EditorApplication.delayCall += ResumeReloadedPreview;
         }
 
         private void OnDisable()
         {
+            if (s_liveInstance == this)
+                s_liveInstance = null;
             if (previewEnabled)
                 RememberPlayback();
             CommitClocks();
@@ -331,12 +357,19 @@ namespace CloudSky.Editor
             EditorSceneManager.sceneSaved -= OnSceneSaved;
             EditorSceneManager.sceneClosing -= OnSceneClosing;
             EditorSceneManager.activeSceneChangedInEditMode -= OnActiveSceneChanged;
+            SceneView.duringSceneGui -= OnSceneGUIForPainterRadar;
             if (runtimeProfile != null)
                 DestroyImmediate(runtimeProfile);
             runtimeProfile = null;
             if (bakerPreviewTex != null)
                 DestroyImmediate(bakerPreviewTex);
             bakerPreviewTex = null;
+        }
+
+        private void OnSceneGUIForPainterRadar(SceneView sv)
+        {
+            if (tab == 5 && publishSubTab == 3 && Event.current != null && Event.current.type == EventType.Repaint)
+                Repaint();
         }
 
         private void BeforeReload()
@@ -462,6 +495,15 @@ namespace CloudSky.Editor
         // =====================================================================
         private void OnGUI()
         {
+            // 支持像开放世界游戏一样直接按 M 键弹出「天穹战术气象大地图」
+            if (Event.current != null && Event.current.type == EventType.KeyDown
+                && Event.current.keyCode == KeyCode.M && Event.current.modifiers == EventModifiers.None
+                && !EditorGUIUtility.editingTextField && profile != null)
+            {
+                Event.current.Use();
+                CloudSkyTacticalMapWindow.OpenForProfile(profile);
+            }
+
             NNKCloudGuiStyle.DrawCanvasBackground(new Rect(0f, 0f, position.width, position.height));
 
             string[] qLabels = CloudSkyLoc.PreviewQualityLabels();
@@ -657,13 +699,16 @@ namespace CloudSky.Editor
                     if (position.width >= 560f)
                     {
                         GUILayout.Space(4f);
+                        if (NNKCloudGuiStyle.DrawSecondaryButton(CloudSkyLoc.Content("🗺 气象图(M)", "🗺 気象図(M)", "🗺 Sky Map(M)",
+                            "按 M 键或点击打开全屏游戏级「天穹战术气象大地图」自由绘云", "Mキーで全画面戦術雲ペイントマップを開く", "Press M to open full-screen Sky Tactical Weather Map"), 20f, 82f))
+                            CloudSkyTacticalMapWindow.OpenForProfile(profile);
                         if (NNKCloudGuiStyle.DrawSecondaryButton(CloudSkyLoc.Content("地面视角", "地上視点", "Ground View",
-                            "将 Scene 视图相机移回地面观察点", "Sceneカメラを地上観察点へ移動", "Move Scene camera to ground observer"), 20f, 66f))
+                            "将 Scene 视图相机移回地面观察点", "Sceneカメラを地上観察点へ移動", "Move Scene camera to ground observer"), 20f, 64f))
                             FocusObservationPoint();
                         using (new EditorGUI.DisabledScope(!profile.HasMaterialSnapshot))
                         {
                             if (NNKCloudGuiStyle.DrawSecondaryButton(CloudSkyLoc.Content("快照", "高画質確認", "Snapshot",
-                                "按完整采样率渲染高清对比快照", "フル品質スナップショットを描画", "Render full-quality snapshot"), 20f, 52f))
+                                "按完整采样率渲染高清对比快照", "フル品質スナップショットを描画", "Render full-quality snapshot"), 20f, 50f))
                                 ReviewFullQuality();
                         }
                     }
@@ -2170,8 +2215,10 @@ namespace CloudSky.Editor
                 else
                 {
                     serializedProfile.ApplyModifiedProperties();
+                    float maxDist = profile != null ? profile.MaxCloudDistance : 70000f;
+                    Vector2 windDir = profile != null ? new Vector2(profile.Wind.x, profile.Wind.y) : Vector2.right;
                     if (NNKCloudTextureBakerWindow.DrawCloudPainter(profile.UdsCloudAssets, profile.UdsSettings,
-                        ref painterBrushMode, ref painterBrushRadius, ref painterBrushStrength, profile))
+                        ref painterBrushMode, ref painterBrushRadius, ref painterBrushStrength, profile, maxDist, windDir))
                     {
                         EditorUtility.SetDirty(profile);
                         serializedProfile.Update();
@@ -3158,6 +3205,10 @@ namespace CloudSky.Editor
             {
                 animationTime += elapsed;
                 needsRefresh = true;
+            }
+            if (solarPlaying || animationPlaying)
+            {
+                CloudSkyTacticalMapWindow.RepaintIfOpen();
             }
             bool wasWaitingForNightEffects = compilation.NightEffectsPending;
             bool wasWaitingForNightLighting = compilation.NightLightingPending;

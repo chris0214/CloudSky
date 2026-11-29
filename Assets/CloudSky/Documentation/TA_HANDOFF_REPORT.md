@@ -35,6 +35,7 @@ Assets/CloudSky/
 │   ├── SpectralMultiScattering.shader      # 预积分 4 波段各向同性多重散射 LUT 生成器 (32×32)
 │   ├── CloudSkySkyView.shader              # 球面非均匀地平线加密 SkyView LUT 生成器 (192×108)
 │   ├── CloudSkyBaked.shader                # 静态 6 面体线性 HDR Cubemap 显示着色器
+│   ├── CloudSkyEditorTacticalMap.shader    # 全屏 M 键「天穹战术气象大地图」实时卫星云海与地形蓝图着色器
 │   ├── NNKCloudNoiseGen.compute            # 纯数学 GPU 分片烘焙器（生成 256³/512³ 体积云噪声）
 │   └── Includes/
 │       ├── SpectralAtmosphere.cginc        # 4 波段连续光谱物理大气核心（CIE 1931 正交求积 + 太阳软半影）
@@ -54,7 +55,8 @@ Assets/CloudSky/
 │   ├── CloudSkyBuilder.cs                  # VRChat 零脚本材质固化器、LUT 重建与纯净白名单 .unitypackage 导出
 │   ├── CloudSkyDepthVolumeSync.cs          # CloudSky Depth Volume 自动装配与材质参数实时镜像同步
 │   ├── CloudSkyWeatherVolumeSync.cs        # CloudSky Atmospheric Volume 自动装配、按需启停与参数同步
-│   ├── NNKCloudTextureBakerWindow.cs       # GPU 3D/2D 噪声烘焙工坊 + 5 档纵向剖面曲线台 + 俯视手绘云图画板
+│   ├── CloudSkyTacticalMapWindow.cs        # 游戏级 M 键「天穹战术气象大地图」（滚轮缩放 / 地形轮廓 / 连笔绘云 / 双击看云）
+│   ├── NNKCloudTextureBakerWindow.cs       # GPU 3D/2D 噪声烘焙工坊 + 5 档纵向剖面曲线台 + 卫星云图小地图画板
 │   ├── CloudSkyCubemapBaker.cs             # 6 面体线性 HDR Cubemap 离线烘焙器
 │   └── CloudSkyHandoffEntry.cs             # 自动化回归测试、多机位截图对比与一键验证入口
 ├── Generated/                              # 100% 程序化生成的体积纹理与星表资产

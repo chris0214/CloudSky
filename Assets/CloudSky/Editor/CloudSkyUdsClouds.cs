@@ -118,7 +118,7 @@ namespace CloudSky.Editor
         [Header("局部手绘云图")]
         public bool UseCloudPaint = false;
         public Vector2 CloudPaintCenterXZ = Vector2.zero;
-        [Range(5000f, 80000f)] public float CloudPaintWorldSize = 30000f;
+        [Range(6000f, 160000f)] public float CloudPaintWorldSize = 80000f;
         [Range(0f, 1f)] public float CloudPaintOpacity = 1f;
 
         [Header("近景精度与双通道雕刻")]
@@ -257,6 +257,8 @@ namespace CloudSky.Editor
             CbDensity = 1.35f;
             CbOffsetXZ = new Vector2(6500f, 23500f);
             UseCloudPaint = false;
+            CloudPaintCenterXZ = Vector2.zero;
+            CloudPaintWorldSize = 80000f;
             CloudPaintOpacity = 1f;
             BottomSmoothHeight = 0.09f;
             EdgeCrispness = 0.68f;
@@ -1555,7 +1557,7 @@ namespace CloudSky.Editor
                 material.SetVector("_NnkCloudPaintMapping", new Vector4(
                     s.CloudPaintCenterXZ.x,
                     s.CloudPaintCenterXZ.y,
-                    Mathf.Clamp(s.CloudPaintWorldSize, 5000f, 80000f),
+                    Mathf.Clamp(s.CloudPaintWorldSize, 6000f, 160000f),
                     Mathf.Clamp01(s.CloudPaintOpacity)));
                 material.SetVector("_NnkCbGeo", new Vector4(
                     Mathf.Clamp01(s.CbCoverage),
@@ -1700,7 +1702,7 @@ namespace CloudSky.Editor
                 settings.FloorVariationShade = de.z;
                 settings.UseCloudPaint = de.w > 0.5f;
                 settings.CloudPaintCenterXZ = new Vector2(pm.x, pm.y);
-                settings.CloudPaintWorldSize = pm.z > 1000f ? pm.z : 30000f;
+                settings.CloudPaintWorldSize = pm.z > 1000f ? Mathf.Clamp(pm.z, 6000f, 160000f) : 80000f;
                 settings.CloudPaintOpacity = pm.w;
                 settings.CbCoverage = cg.x;
                 settings.CbAnvil = cg.y;
