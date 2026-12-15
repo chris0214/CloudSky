@@ -694,7 +694,6 @@ namespace CloudSky.Editor
             Root + "/Profiles/Studio.asset",
             Root + "/Scenes/CloudSky Demo.unity",
             Root + "/Documentation/USER_GUIDE.md",
-            Root + "/Documentation/TA_HANDOFF_REPORT.md",
             Root + "/Documentation/ThirdPartyNotices.md",
             Root + "/Documentation/HPVolumeCloud-LICENSE.txt"
         };
@@ -715,8 +714,7 @@ namespace CloudSky.Editor
         public static void ExportPackage()
         {
             Directory.CreateDirectory("Releases");
-            Directory.CreateDirectory("Releases/CloudSky_v1.0_Release");
-            Directory.CreateDirectory("Releases/CloudSky_v1.0.1_Release");
+            Directory.CreateDirectory("Releases/CloudSky_v1.0.2_Release");
             var assetFiles = new System.Collections.Generic.List<string>();
             foreach (string entry in ReleaseWhitelist)
             {
@@ -736,11 +734,10 @@ namespace CloudSky.Editor
                     assetFiles.Add(entry);
                 }
             }
-            string releasePkgV101 = "Releases/CloudSky_v1.0.1_Release/CloudSky-BIRP-PC.unitypackage";
-            AssetDatabase.ExportPackage(assetFiles.ToArray(), releasePkgV101, ExportPackageOptions.Default);
-            File.Copy(releasePkgV101, "Releases/CloudSky_v1.0_Release/CloudSky-BIRP-PC.unitypackage", overwrite: true);
-            File.Copy(releasePkgV101, "Releases/CloudSky-BIRP-PC.unitypackage", overwrite: true);
-            Debug.Log("CloudSky: exported clean commercial package (0 internal QA scripts) -> " + releasePkgV101);
+            string releasePackage = "Releases/CloudSky_v1.0.2_Release/CloudSky-BIRP-PC.unitypackage";
+            AssetDatabase.ExportPackage(assetFiles.ToArray(), releasePackage, ExportPackageOptions.Default);
+            File.Copy(releasePackage, "Releases/CloudSky-BIRP-PC.unitypackage", overwrite: true);
+            Debug.Log("CloudSky: exported clean commercial package (0 internal QA scripts) -> " + releasePackage);
         }
 
         public static void BuildFinalReleasePackage()

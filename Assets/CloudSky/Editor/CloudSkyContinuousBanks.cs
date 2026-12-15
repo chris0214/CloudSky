@@ -185,6 +185,7 @@ namespace CloudSky.Editor
             CloudSkyRealSkyAssets.EnsureNightSkyDefaults(sky, enableMoon: true);
             sky.RainbowEnabled = false;
             sky.SecondaryRainbowEnabled = false;
+            sky.RainIntensity = sky.SnowIntensity = 0f;
             sky.IceHaloMask = 0;
             sky.IceHaloFreeElevation = false;
             sky.SunCloudIntensity = 1.25f;

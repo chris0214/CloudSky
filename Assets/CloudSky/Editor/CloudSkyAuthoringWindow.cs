@@ -22,6 +22,7 @@ namespace CloudSky.Editor
         private const string PreviewQualityKey = "CloudSky.SkyStudio.SceneQuality.";
         private const string ExpertModeKey = "CloudSky.Studio.ExpertMode";
         private const int CustomPreviewQuality = 4;
+        private readonly CloudSkyWeatherPanel weatherPanel = new CloudSkyWeatherPanel();
         private const int FollowProfileQuality = 3;
         private const string SpatialBudgetKey = PreviewQualityKey + "SpatialBudget";
         private static readonly Quaternion GroundViewRotation = Quaternion.Euler(-14f, 140f, 0f);
@@ -633,6 +634,7 @@ namespace CloudSky.Editor
             // 6. 主滚动参数区（宽窗自动双列卡片网格，窄窗自动单列堆叠）
             GUILayout.Space(2f);
             scroll = EditorGUILayout.BeginScrollView(scroll);
+            weatherPanel.Draw(previewEnabled);
             using (new EditorGUILayout.HorizontalScope())
             {
                 GUILayout.Space(8f);
@@ -1020,7 +1022,7 @@ namespace CloudSky.Editor
                         DrawCelestialSunMoonCard();
                     if (MatchesSearch("星空 恒星 银河 流星 极光 气辉 star galaxy milky way meteor aurora airglow"))
                         DrawStarsGalaxyAuroraCard();
-                    if (MatchesSearch("风暴 闪电 落雷 雨幡 storm lightning virga weather"))
+                    if (MatchesSearch("风暴 闪电 落雷 雨幡 雨量 雪量 雨雪联动 降雨 降雪 心雨 凛冬 降雪量 storm lightning virga weather rain snow XinYu LinDong"))
                         DrawStormAndCycleCard();
                     if (MatchesSearch("彩虹 副虹 霓 日晕 日弧 幻日 镜头光晕 rainbow halo sun dog lens flare"))
                         DrawOpticsHalosFlareCard();
@@ -2037,14 +2039,16 @@ namespace CloudSky.Editor
         {
             SerializedProperty lightEn = serializedProfile.FindProperty(nameof(CloudSkyProfile.LightningEnabled));
             SerializedProperty virgaP = serializedProfile.FindProperty(nameof(CloudSkyProfile.VirgaIntensity));
-            bool anyActive = lightEn.boolValue || virgaP.floatValue > 0.004f;
-            string hint = anyActive
-                ? CloudSkyLoc.Tr("雷暴已启用", "雷雨 ON", "Storm ON")
-                : CloudSkyLoc.Tr("闪电 · 雨幡", "雷・遠景雨筋", "Lightning & Virga");
+            bool precipitation = serializedProfile.FindProperty(nameof(CloudSkyProfile.RainIntensity)).floatValue > 0f
+                || serializedProfile.FindProperty(nameof(CloudSkyProfile.SnowIntensity)).floatValue > 0f;
+            string hint = precipitation
+                ? CloudSkyLoc.Tr("有降水", "降水あり", "Precipitation")
+                : lightEn.boolValue ? CloudSkyLoc.Tr("闪电已启用", "雷 ON", "Lightning ON")
+                : CloudSkyLoc.Tr("无降水", "降水なし", "Dry");
 
             bool open = HasSearch || foldStormAndCycle;
             if (!NNKCloudGuiStyle.BeginFoldoutCard(
-                CloudSkyLoc.Tr("风暴闪电与远景雨幡", "雷・落雷と遠景の雨筋", "Storm Lightning & Horizon Virga"),
+                CloudSkyLoc.Tr("闪电、雨雪联动与远景雨幡", "雷・雨雪連携・遠景の雨筋", "Lightning, Rain & Snow"),
                 NNKCloudGuiStyle.AccentStorm, ref open, hint))
             {
                 if (!HasSearch) foldStormAndCycle = open;
@@ -2072,13 +2076,13 @@ namespace CloudSky.Editor
                 }
             }
 
-            // 远景雨幡 / 雪幕
-            NNKCloudGuiStyle.DrawSubHeader(CloudSkyLoc.Tr("远景云底雨幡与雪幕（近景雨雪由 CloudRain / CloudSnow 独立承接）",
-                "遠景の雨筋・雪霞（近景雨雪は CloudRain / CloudSnow で独立描画）",
-                "Distant Horizon Virga (Pairs with standalone CloudRain / CloudSnow)"));
+            NNKCloudGuiStyle.DrawSubHeader(CloudSkyLoc.Tr("雨雪联动（近景需配套插件跟随天空）",
+                "雨雪連携（近景は対応プラグインで空に追従）", "Precipitation (nearby effects require compatible followers)"));
+            PropertyWithReset(nameof(CloudSkyProfile.RainIntensity), CloudSkyLoc.Tr("雨量", "雨量", "Rain Intensity"), 0f);
+            PropertyWithReset(nameof(CloudSkyProfile.SnowIntensity), CloudSkyLoc.Tr("雪量", "降雪量", "Snow Intensity"), 0f);
             PropertyWithReset(nameof(CloudSkyProfile.VirgaIntensity),
                 CloudSkyLoc.Tr("远景云底雨幡 / 雪幕强度", "遠景の雨筋・雪幕の濃さ", "Distant Virga Veil"), 0f);
-            if (virgaP.floatValue > 0.002f)
+            if (virgaP.floatValue > 0.002f || precipitation)
                 Property(nameof(CloudSkyProfile.PrecipWindTilt), CloudSkyLoc.Tr("随风斜吹倾角", "風による傾き", "Wind Slant"));
 
             if (ExpertMode)

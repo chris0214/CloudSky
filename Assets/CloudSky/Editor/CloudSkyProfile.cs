@@ -400,6 +400,9 @@ namespace CloudSky.Editor
         [Range(0f, 1f)] public float LightningBoltAmount = 0.65f;
         [Range(1200f, 9000f)] public float LightningRadiusMeters = 3800f;
         [ColorUsage(false, true)] public Color LightningColor = new Color(0.76f, 0.85f, 1.00f);
+        // Independent weather signals. Legacy profiles default to dry even under heavy cloud cover.
+        [Range(0f, 1f)] public float RainIntensity;
+        [Range(0f, 1f)] public float SnowIntensity;
         [Range(0f, 1f)] public float VirgaIntensity;
         [Range(0f, 1.5f)] public float PrecipWindTilt = 0.45f;
 
@@ -948,6 +951,12 @@ namespace CloudSky.Editor
             PowderStrength = source.GetFloat("_PowderStrength");
             AerialPerspective = source.GetFloat("_AerialPerspective");
             CloudLightShafts = source.HasProperty("_CloudLightShafts") ? source.GetFloat("_CloudLightShafts") : 0f;
+            Vector4 precip = source.HasProperty("_WeatherPrecip")
+                ? source.GetVector("_WeatherPrecip") : new Vector4(0f, 0f, 0f, 0.45f);
+            RainIntensity = Mathf.Clamp01(precip.x);
+            SnowIntensity = Mathf.Clamp01(precip.y);
+            VirgaIntensity = precip.z;
+            PrecipWindTilt = precip.w;
             if (source.HasProperty("_Rainbow"))
             {
                 Vector4 rainbow = source.GetVector("_Rainbow");
@@ -988,12 +997,6 @@ namespace CloudSky.Editor
                 }
                 if (source.HasProperty("_StormLightningColor"))
                     LightningColor = source.GetColor("_StormLightningColor");
-                if (source.HasProperty("_WeatherPrecip"))
-                {
-                    Vector4 wp = source.GetVector("_WeatherPrecip");
-                    VirgaIntensity = wp.z;
-                    PrecipWindTilt = wp.w;
-                }
                 LightningSceneBounce = source.HasProperty("_StormSceneBounce")
                     ? Mathf.Clamp(source.GetFloat("_StormSceneBounce"), 0f, 2.5f) : 1.0f;
                 if (source.HasProperty("_WeatherHeightFog"))
@@ -1682,8 +1685,8 @@ namespace CloudSky.Editor
             if (material.HasProperty("_WeatherPrecip"))
             {
                 material.SetVector("_WeatherPrecip", new Vector4(
-                    0f,
-                    0f,
+                    Mathf.Clamp01(RainIntensity),
+                    Mathf.Clamp01(SnowIntensity),
                     Mathf.Clamp01(VirgaIntensity),
                     Mathf.Clamp(PrecipWindTilt, 0f, 1.5f)));
             }

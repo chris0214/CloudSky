@@ -1,10 +1,19 @@
-CloudSky v1.0.1 
+# CloudSky v1.0.2
+
+**[v1.0.2 · 天空与场景天气联动](https://github.com/chris0214/CloudSky/releases/tag/v1.0.2)**
+
+在 CloudSky Studio 的「环境联动」中检查当前场景。选择雨雪控制器和需要联动的材质后，点击「一键关联当前场景」。
+
+雨量与雪量可以分别调整。新增可选的云层采样上限，默认关闭。
+
+由龙娘ChatGPT6.3Astra 协助DEBUG~爱你喵
+
 本项目全部代码、着色器、编辑器工具与程序化体积云噪声采用 **MIT License**（见 [Assets/CloudSky/LICENSE.txt](Assets/CloudSky/LICENSE.txt)）。
 
 随包附带的真实观测天体数据遵循各自上游开源/公共领域协议（详见 [Assets/CloudSky/Documentation/ThirdPartyNotices.md](Assets/CloudSky/Documentation/ThirdPartyNotices.md)）：`HYG v4.4` 恒星目录衍生数据遵循 `CC BY-SA 4.0`，`ESO` 银河全景图遵循 `CC BY 4.0`，`NASA SVS 2020` 银河与 `LRO` 月面图属于公共领域（Public Domain）。
 
 快速使用教程：
-1. 使用 Unity `2022.3.22f1` 打开本工程，双击打开 `Assets/CloudSky/Scenes/CloudSky Demo.unity`。
+1. 从上方发布页下载 `CloudSky-BIRP-PC.unitypackage` 并导入 Unity `2022.3.22f1` 工程，双击打开 `Assets/CloudSky/Scenes/CloudSky Demo.unity`。
 2. 点击顶部菜单 **`Tools -> CloudSky -> CloudSky Studio`**。
 3. 在圆角工作台中一键切换 **中 / 日 / EN** 语言与 **6 套常用天气预设**（晴朗蓝天 / 晴空积云 / 绯红晚霞 / 清澈蓝调 / 阴雨雷暴 / 寒冬雪云），点击右下角 **`[一键发布 VRChat 天空材质]`** 即可按场景独立输出至 `Assets/CloudSkyPublished/<场景名>/`，固化为 100% 零运行时脚本的 VRChat 天空材质。
 

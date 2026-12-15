@@ -353,6 +353,7 @@ namespace CloudSky.Editor
                 profile.HighCloudShapeMask = 0;
                 profile.MeteorShowerEnabled = false;
                 profile.LightningEnabled = false;
+                profile.RainIntensity = profile.SnowIntensity = 0f;
                 profile.VirgaIntensity = 0f;
                 profile.PrecipWindTilt = 0.45f;
                 profile.LightningSceneBounce = 1.0f;
@@ -1162,6 +1163,7 @@ namespace CloudSky.Editor
                         profile.LightningBoltAmount = 0.92f;
                         profile.LightningRadiusMeters = 3900f;
                         profile.LightningColor = new Color(0.58f, 0.74f, 1.00f);
+                        profile.RainIntensity = 1f;
                         profile.VirgaIntensity = 0.82f;
                         profile.PrecipWindTilt = 0.44f;
                         profile.HeightFogDensity = 0.14f;
@@ -1196,6 +1198,7 @@ namespace CloudSky.Editor
                         profile.AmbientIntensity = 0.88f;
                         profile.SunCloudIntensity = 1.08f;
                         profile.Wind = new Vector4(0.82f, 0.57f, 14f, 1.0f);
+                        profile.RainIntensity = 0.35f;
                         profile.VirgaIntensity = 0.72f;
                         profile.PrecipWindTilt = 0.36f;
                     }
@@ -1230,6 +1233,7 @@ namespace CloudSky.Editor
                         profile.AmbientIntensity = 1.24f;
                         profile.SunCloudIntensity = 1.12f;
                         profile.Wind = new Vector4(0.76f, 0.65f, 8.5f, 0.8f);
+                        profile.SnowIntensity = 0.8f;
                         profile.VirgaIntensity = 0.68f;
                         profile.PrecipWindTilt = 0.26f;
                         profile.HeightFogDensity = 0.22f;
@@ -1262,6 +1266,7 @@ namespace CloudSky.Editor
                         profile.Exposure = 0.82f;
                         profile.AmbientIntensity = 0.90f;
                         profile.SunCloudIntensity = 1.28f;
+                        profile.RainIntensity = 0.2f;
                         profile.VirgaIntensity = 0.62f;
                         profile.RainbowAutoCoupling = 1.35f;
                     }
@@ -1385,6 +1390,7 @@ namespace CloudSky.Editor
                         profile.AmbientIntensity = 1.02f;
                         profile.SunCloudIntensity = 1.16f;
                         profile.Wind = new Vector4(0.88f, 0.48f, 18.5f, 1.1f);
+                        profile.SnowIntensity = 1f;
                         profile.VirgaIntensity = 0.68f;
                         profile.PrecipWindTilt = 0.62f;
                         profile.HeightFogDensity = 0.18f;

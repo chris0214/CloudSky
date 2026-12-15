@@ -112,7 +112,7 @@ Assets/CloudSky/
 3. **三语 UI 暴露**：在 `Assets/CloudSky/Editor/CloudSkyAuthoringWindow.cs` 对应分类卡片中调用 `PropertyWithReset("FieldName", CloudSkyLoc.Tr("中文名", "日本語名", "English Name"), defaultVal)`；日常高频参数放外层，底层数学微调参数包裹在 `if (ExpertMode)` 内。
 4. **运行一键回归验证**：关闭交互式编辑器后执行：
    ```powershell
-   M:\UnityHub\ins\2022.3.22f1\Editor\Unity.exe -batchmode -quit -projectPath "M:\VrchatShader\VolumeCloudSystem" -executeMethod CloudSky.Editor.CloudSkyHandoffEntry.VerifyStudioGuiAndCorePresets -logFile "Logs\Verify.log"
+   Unity.exe -batchmode -quit -projectPath "<ProjectPath>" -executeMethod CloudSky.Editor.CloudSkyHandoffEntry.VerifyStudioGuiAndCorePresets -logFile "Logs/Verify.log"
    ```
    确认 `ExitCode = 0`、`NonEditorCS = 0` 且 `Logs/StudioCorePresets_Verify/` 下 6 张基准图色彩与亮度正常。
 

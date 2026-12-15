@@ -1,5 +1,14 @@
 # CloudSky Studio 使用说明（User Guide）
 
+**[v1.0.2 · 天空与场景天气联动](https://github.com/chris0214/CloudSky/releases/tag/v1.0.2)**
+
+在 CloudSky Studio 的「环境联动」中检查当前场景。选择雨雪控制器和需要联动的材质后，点击「一键关联当前场景」。
+
+雨量与雪量可以分别调整。新增可选的云层采样上限，默认关闭。
+
+由龙娘ChatGPT6.3Astra 协助DEBUG~爱你喵
+
+
 > **适用环境**：Unity `2022.3.22f1`（推荐 VRChat SDK3 官方基线版本）  
 > **渲染管线**：Built-in Render Pipeline（BIRP，Unity 内置前向渲染管线） · **Linear（线性色彩空间）**  
 > **目标平台**：PC Windows (Direct3D 11) · **VRChat 世界 100% 零运行时脚本原生兼容**  
